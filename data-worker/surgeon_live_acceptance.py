@@ -41,7 +41,23 @@ def _error_fields(exc):
     result = {"error_type": type(exc).__name__}
     if isinstance(exc, httpx.HTTPStatusError):
         result["http_status"] = exc.response.status_code
+    if isinstance(exc, CommentsEvidenceError):
+        result.update(exc.details)
     return result
+
+
+class CommentsEvidenceError(RuntimeError):
+    def __init__(self, packet):
+        self.details = {}
+        for key in ("status", "failure_code", "failure_stage", "failure_type"):
+            value = packet.get(key)
+            if isinstance(value, str) and len(value) <= 100 and all(c.isalnum() or c == "_" for c in value):
+                self.details[f"comment_{key}"] = value
+        for key in ("fetched_count", "eligible_count", "returned_count", "failure_http_status"):
+            value = packet.get(key)
+            if type(value) is int and value >= 0:
+                self.details[f"comment_{key}"] = value
+        super().__init__("individual comment evidence unavailable")
 
 
 def verify_live_acceptance(client, *, connection=None):
@@ -95,6 +111,8 @@ def verify_live_acceptance(client, *, connection=None):
                     raise RuntimeError("fresh public metrics required")
                 stage = "comments"
                 comments = _call(connection, "get_peer_top_comments_tool", {"account": account, "video_id": vid})
+                if comments.get("status") != "ok":
+                    raise CommentsEvidenceError(comments)
                 fetched, eligible, returned = (comments.get(k) for k in ("fetched_count", "eligible_count", "returned_count"))
                 released = comments.get("comments")
                 if (comments.get("status") != "ok" or comments.get("account") != account

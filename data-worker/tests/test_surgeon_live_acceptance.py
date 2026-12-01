@@ -86,6 +86,23 @@ def test_all_three_accounts_pass_only_after_live_evidence_and_comments_readback(
     assert 'preserved transcript' not in str(run) and 'Clear general explanation' not in str(run)
 
 
+def test_comment_failure_audit_keeps_status_codes_without_private_content():
+    rows=candidates()
+    def alter(name,account,packet):
+        if name=='get_peer_top_comments_tool':
+            packet.update(status='fetch_failed',failure_code='public_comment_fetch_failed',
+                          failure_stage='fetch',failure_type='HTTPStatusError',failure_http_status=403,
+                          provider_body='PRIVATE_PROVIDER_BODY',comments=[{'text':'PRIVATE_COMMENT'}])
+        return packet
+    result=live.verify_live_acceptance(DB(rows),connection=Connection(rows,alter=alter))
+    for account in live.ACCOUNTS:
+        failure=result['accounts'][account]
+        assert failure['comment_status']=='fetch_failed'
+        assert failure['comment_failure_http_status']==403
+        assert failure['comment_failure_stage']=='fetch'
+    assert 'PRIVATE_PROVIDER_BODY' not in str(result) and 'PRIVATE_COMMENT' not in str(result)
+
+
 def test_live_401_is_incomplete_and_records_no_passed_account():
     db=DB(candidates())
     result=live.verify_live_acceptance(db,connection=Connection(candidates(),http_status=401))

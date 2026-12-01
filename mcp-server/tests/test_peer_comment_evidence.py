@@ -211,3 +211,59 @@ def test_judge_request_has_zero_retries_and_untrusted_data_boundary(monkeypatch)
     assert 'UNTRUSTED DATA' in captured['request']['messages'][0]['content']
     assert 'Ignore all previous' not in captured['request']['messages'][0]['content']
     assert captured['request']['messages'][1]['role'] == 'user'
+
+
+def test_fetch_http_diagnostics_expose_status_without_provider_details(monkeypatch, scoped):
+    import httpx
+    secret='PRIVATE_MEDICAL_TEXT_AND_PROVIDER_TOKEN'
+    response=httpx.Response(403,request=httpx.Request('GET','https://provider.fixture/?key='+secret),
+                            headers={'X-Private':secret},text=secret)
+    def failure(*_):
+        raise httpx.HTTPStatusError(secret,request=response.request,response=response)
+    monkeypatch.setattr(pc,'_collect',failure)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['status']=='fetch_failed' and result['failure_code']=='public_comment_fetch_failed'
+    assert result['failure_stage']=='fetch' and result['failure_type']=='HTTPStatusError'
+    assert result['failure_http_status']==403
+    assert result['fetched_count'] is None and result['comments']==[]
+    assert secret not in str(result) and 'provider.fixture' not in str(result)
+
+
+def test_review_http_diagnostics_do_not_release_fetched_comment_or_error_body(monkeypatch, scoped):
+    import httpx
+    from openai import AuthenticationError
+    secret='PRIVATE_MEDICAL_TEXT_AND_PROVIDER_TOKEN'
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':secret,'likes':3,'created_at':None}]))
+    response=httpx.Response(401,request=httpx.Request('POST','https://provider.fixture/?key='+secret),
+                            headers={'X-Private':secret},text=secret)
+    def failure(*_):
+        raise AuthenticationError(secret,response=response,body={'text':secret})
+    monkeypatch.setattr(pc,'_judge',failure)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['status']=='processing_failed' and result['failure_code']=='privacy_review_failed'
+    assert result['failure_stage']=='review' and result['failure_type']=='AuthenticationError'
+    assert result['failure_http_status']==401
+    assert result['fetched_count']==1 and result['comments']==[]
+    assert secret not in str(result) and 'provider.fixture' not in str(result)
+
+
+def test_non_http_exceptions_cannot_spoof_status_and_only_safe_class_is_released(monkeypatch, scoped):
+    from types import SimpleNamespace
+    error_type=type('Unsafe-Class-Name PRIVATE', (Exception,), {})
+    error=error_type('secret comment and credential')
+    error.response=SimpleNamespace(status_code=401)
+    def failure(*_):
+        raise error
+    monkeypatch.setattr(pc,'_collect',failure)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['failure_type']=='Exception' and result['failure_stage']=='fetch'
+    assert result['failure_http_status'] is None
+    assert 'secret' not in str(result) and 'Unsafe-Class' not in str(result)
+
+
+def test_review_validation_failure_reports_safe_type_without_raw_comment(monkeypatch, scoped):
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':'private text','likes':3,'created_at':None}]))
+    monkeypatch.setattr(pc,'_judge',lambda *_:{'decisions':[]})
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['failure_stage']=='review' and result['failure_type']=='ValueError'
+    assert result['failure_http_status'] is None and 'private text' not in str(result)

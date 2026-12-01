@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 
 from common import config
 from tools.tiktok_shared import fetch_tiktok_post
@@ -42,6 +42,19 @@ not medical disclosures. Include every id, no duplicates, no other keys. Default
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _failure_diagnostics(stage: str, error: Exception) -> dict[str, Any]:
+    """Operational enums only: never serialize provider error messages or bodies."""
+    name = type(error).__name__
+    safe_name = name if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', name) else 'Exception'
+    status = None
+    if ((stage == 'fetch' and isinstance(error, httpx.HTTPStatusError))
+            or (stage == 'review' and isinstance(error, APIStatusError))):
+        candidate = error.response.status_code
+        if type(candidate) is int and 100 <= candidate <= 599:
+            status = candidate
+    return {'failure_stage': stage, 'failure_type': safe_name, 'failure_http_status': status}
 
 
 def _get_page(video_id: str, cursor: int, timeout: float, deadline: float) -> dict[str, Any]:
@@ -244,8 +257,9 @@ def get_peer_top_comments(account: str, video_id: str, limit: int = 15) -> dict[
     try:
         comments, sample = _collect(video_id, start + FETCH_SECONDS)
         base.update(sample, observed_at=_now(), fetched_count=len(comments))
-    except Exception:
-        return {**base, 'status': 'fetch_failed', 'failure_code': 'public_comment_fetch_failed'}
+    except Exception as exc:
+        return {**base, 'status': 'fetch_failed', 'failure_code': 'public_comment_fetch_failed',
+                **_failure_diagnostics('fetch', exc)}
     if not comments:
         return {**base, 'status': 'ok', 'eligible_count': 0}
     try:
@@ -262,5 +276,6 @@ def get_peer_top_comments(account: str, video_id: str, limit: int = 15) -> dict[
             row['source_video_url'] = source_url
         return {**base, 'status': 'ok', 'reviewed_at': _now(),
                 'eligible_count': len(eligible), 'returned_count': len(released), 'comments': released}
-    except Exception:
-        return {**base, 'status': 'processing_failed', 'failure_code': 'privacy_review_failed'}
+    except Exception as exc:
+        return {**base, 'status': 'processing_failed', 'failure_code': 'privacy_review_failed',
+                **_failure_diagnostics('review', exc)}

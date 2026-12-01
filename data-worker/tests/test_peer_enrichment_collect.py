@@ -157,6 +157,47 @@ def test_invalid_timing_is_rejected(segment):
         collector._validate_segments([segment], "Stop.", 10)
 
 
+def test_asr_centisecond_boundary_rounding_is_clamped_to_real_duration():
+    segments = [{"start": 0, "end": 1.01, "text": "Stop."}]
+    clean = collector._validate_segments(segments, "Stop.", 1.004)
+    assert clean == [{"start": 0, "end": 1.004, "text": "Stop.",
+                      "model_end": 1.01, "timing_adjustment": "clipped_to_media_end"}]
+    assert segments[0]["end"] == 1.01
+
+
+@pytest.mark.parametrize("segment", [
+    {"start": 0, "end": 1.255, "text": "Stop."},
+    {"start": 1.004, "end": 1.01, "text": "Stop."},
+    {"start": 1.005, "end": 1.01, "text": "Stop."},
+])
+def test_boundary_normalization_never_accepts_gross_overshoot_or_outside_start(segment):
+    with pytest.raises(collector.EnrichmentError, match="invalid_transcript_timing"):
+        collector._validate_segments([segment], "Stop.", 1.004)
+
+
+def test_ordered_speech_segments_may_have_small_real_overlap():
+    segments = [{"start": 0, "end": 0.7, "text": "Bowel"},
+                {"start": 0.68, "end": 1, "text": "surgery."}]
+    assert collector._validate_segments(segments, "Bowel surgery.", 1.004) == segments
+
+
+def test_measured_final_asr_tail_is_clipped_with_original_boundary_retained():
+    duration = 67.268005
+    segments = [{"start": 0, "end": 3, "text": "Public speech."},
+                {"start": 64, "end": 67.48, "text": "Closing speech."}]
+    clean = collector._validate_segments(segments, "Public speech. Closing speech.", duration)
+    assert clean[0] == segments[0]
+    assert clean[1] == {"start": 64, "end": duration, "text": "Closing speech.",
+                        "model_end": 67.48, "timing_adjustment": "clipped_to_media_end"}
+
+
+def test_nonfinal_out_of_bounds_segment_is_never_clipped():
+    segments = [{"start": 0, "end": 1.01, "text": "First."},
+                {"start": 0.8, "end": 1.01, "text": "Last."}]
+    with pytest.raises(collector.EnrichmentError, match="invalid_transcript_timing"):
+        collector._validate_segments(segments, "First. Last.", 1.004)
+
+
 def test_short_speech_keeps_timed_segments(monkeypatch, tmp_path):
     from marketing_pipeline.tiktok.stages import transcribe_video
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
@@ -167,6 +208,17 @@ def test_short_speech_keeps_timed_segments(monkeypatch, tmp_path):
     assert result["status"] == "present"
     assert result["fields"]["transcript"] == "Stop."
     assert result["metadata"]["transcript_segments"][0]["end"] == 1
+
+
+def test_normalized_boundary_has_explicit_provenance_reason(monkeypatch, tmp_path):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
+                        ([{"start": 0, "end": 1.01, "text": "Stop."}], "Stop."))
+    result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+        {"duration_sec": 1.004, "audio_present": True}, "12345")
+    assert result["metadata"]["transcript_segments"][0]["end"] == 1.004
+    assert result["provenance"]["reason"] == "speech_detected_boundary_normalized"
 
 
 def test_completed_speech_processing_can_find_no_speech(monkeypatch, tmp_path):

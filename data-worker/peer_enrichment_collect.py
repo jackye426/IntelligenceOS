@@ -27,6 +27,7 @@ LAYERS = frozenset({"caption", "transcript", "ocr", "components"})
 OPENING_SECONDS = (0.0, 0.5, 1.0, 2.0)
 MAX_MEDIA_BYTES = 80 * 1024**2
 MAX_DURATION_SECONDS = 1800
+ASR_FINAL_TAIL_TOLERANCE_SECONDS = 0.25
 MAX_PHOTO_SLIDES = 35
 MAX_IMAGE_BYTES = 8 * 1024**2
 VERSION = 1
@@ -280,15 +281,24 @@ def _validate_segments(segments, transcript: str, duration: float) -> list[dict]
         raise EnrichmentError("incomplete_transcription")
     clean = []
     previous_start = -1.0
-    for segment in segments:
+    for index, segment in enumerate(segments):
         if not isinstance(segment, dict):
             raise EnrichmentError("invalid_transcript_timing")
         start, end = _number(segment.get("start")), _number(segment.get("end"))
         text = segment.get("text")
-        if (start is None or end is None or not 0 <= start < end <= duration
+        # ASR may place the last estimated boundary just beyond physical media
+        # (observed: 67.48 versus 67.268005 seconds). Bound only that final tail,
+        # retaining the model's estimate explicitly. Earlier overruns are errors.
+        overrun = end - duration if end is not None else 0
+        if (start is None or end is None or not 0 <= start < duration or end <= start
+                or overrun > ASR_FINAL_TAIL_TOLERANCE_SECONDS + 1e-9
+                or overrun > 0 and index != len(segments) - 1
                 or start < previous_start or not isinstance(text, str) or not text.strip()):
             raise EnrichmentError("invalid_transcript_timing")
-        clean.append({"start": start, "end": end, "text": text.strip()})
+        row = {"start": start, "end": min(end, duration), "text": text.strip()}
+        if overrun > 0:
+            row.update({"model_end": end, "timing_adjustment": "clipped_to_media_end"})
+        clean.append(row)
         previous_start = start
     if " ".join(row["text"] for row in clean).strip() != transcript.strip():
         raise EnrichmentError("transcript_text_mismatch")
@@ -418,13 +428,17 @@ def _transcript(path: Path, media: Path, payload: dict, details: dict, video_id:
         raise _asr_error("inference", exc) from None
     finally:
         asr.is_garbage_transcript = original_filter
+    original_segments = segments
     segments = _validate_segments(segments, text, details["duration_sec"])
+    timing_adjusted = any(original.get("end") != normalized["end"]
+                          for original, normalized in zip(original_segments, segments))
     status = "present" if segments else "not_present"
     return {"status": status, "fields": {"transcript": text.strip()},
             "metadata": {"transcript_segments": segments, "transcript_status": status},
             "provenance": {"source": "faster_whisper", "model": config.WHISPER_MODEL,
                            "language": "en",
-                           "reason": "speech_detected" if segments else "no_usable_speech", **details}}
+                           "reason": ("speech_detected_boundary_normalized" if timing_adjusted else "speech_detected")
+                           if segments else "no_usable_speech", **details}}
 
 
 def _ocr(path: Path, media: Path, details: dict) -> dict:
