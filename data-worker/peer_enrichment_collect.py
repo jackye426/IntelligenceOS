@@ -344,7 +344,8 @@ def _asr_error(stage: str, error: Exception) -> EnrichmentError:
     if locations:
         diagnostics["locations"] = locations[-3:]
     prefix = f"asr_{stage}_{category}_"
-    return EnrichmentError(prefix + name[:60 - len(prefix) - len(suffix)] + suffix, diagnostics=diagnostics)
+    reason = (prefix + name[:max(0, 60 - len(prefix) - len(suffix))] + suffix)[:60]
+    return EnrichmentError(reason, diagnostics=diagnostics)
 
 
 _OUTRO = re.compile(r"today'?s video|see you (guys )?in the next|peace out|thanks for watching", re.I)

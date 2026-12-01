@@ -237,6 +237,18 @@ def test_known_api_keyword_has_safe_diagnostics_and_reason():
     assert "SECRET" not in json.dumps(failure.diagnostics)
 
 
+def test_safe_traceback_location_never_releases_full_path_or_message():
+    namespace = {}
+    exec(compile("def decode_audio():\n    raise TypeError(\"open() got an unexpected keyword argument 'metadata_errors' SECRET\")",
+                 "/private/SECRET/audio.py", "exec"), namespace)
+    try:
+        namespace["decode_audio"]()
+    except TypeError as error:
+        failure = collector._asr_error("inference", error)
+    assert failure.diagnostics["locations"] == [{"file": "audio.py", "function": "decode_audio", "line": 2}]
+    assert "SECRET" not in json.dumps(failure.diagnostics)
+
+
 def _fake_whisper(text):
     def transcribe(*_args, **_kwargs):
         segments = [SimpleNamespace(start=0, end=3, text=text)] if text else []
