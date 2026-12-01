@@ -10,7 +10,7 @@ For these three accounts, this plan replaces the sampled enrichment scope in [th
 
 ## Production baseline
 
-Verified against production on 1 December 2026. Fresh metrics means a timestamped public observation captured within 48 hours.
+Initial baseline verified against production on 1 December 2026, before implementation. Fresh metrics means a timestamped public observation captured within 48 hours.
 
 | Account | Stored posts | Captions | Plain transcripts | Fresh metrics |
 | --- | ---: | ---: | ---: | ---: |
@@ -34,7 +34,7 @@ Use one versioned contract for all three surgeons and the shared DocMap collecto
 | Identity | Platform, handle, owner scope, video ID, canonical source URL and publish time when observed | Every read, write and queue operation uses the matching identity. Unknown publish time stays null. |
 | Caption | Original creator caption and capture provenance | Store the full observed caption. A successfully confirmed empty caption is a valid absence. |
 | Speech | Full transcript, ordered `{start, end, text}` segments, language, model and processing version | Timing is non-negative, ordered and within the playable duration. Confirmed silence is distinct from failed processing. |
-| Opening text | Frame timestamps and recognised text, OCR model/version and sampling coverage | Sample 0, 0.5, 1 and 2 seconds where frames exist. For shorter videos, record duration and sample all distinct valid timestamps; do not fail solely because the video ends before 2 seconds. |
+| On-screen text | Recognised text, source coordinates, OCR model/version and sampling coverage | For videos, sample 0, 0.5, 1 and 2 seconds where frames exist. For shorter videos, sample all distinct valid timestamps. For photo posts, process every slide using slide indices, never invented seconds. |
 | Public metrics | Available views, likes, comments, shares and saves, with source, capture time and freshness | Missing counters stay null. Keep observations in the existing snapshot tables. Never replace unknown values with zero. |
 | Components | The shared versioned component schema for speaker, hook, topic, claim, supporting explanation, CTA, format and funnel | Extract after raw evidence exists using a generic clinician prompt. Mark results as derived annotations and retain extraction provenance. Never manufacture peer A/B experiments. |
 | Individual comments | Up to 15 eligible top-level comments with text, likes, date when available, source URL and sample provenance | Fetch for a named verified video when an analysis requests comments. Apply the review/ranking rules below. A summary or numeric count cannot satisfy this layer. |
@@ -43,7 +43,7 @@ Persist content in `content_posts.caption`, `content_posts.transcript`, `metadat
 
 Content layer states are `pending`, `processing`, `present`, `not_present`, `processing_failed` and `unavailable`. Record attempts, last attempt, model/version, safe error category and next retry when applicable. `not_present` requires successful processing. `unavailable` requires a verified reason such as a removed or restricted video; provider throttling, authentication failures and decoder errors remain unresolved failures. Preserve previous successful evidence during a failed refresh and expose its age.
 
-Opening OCR supports opening-text analysis only. Do not describe it as evidence of full-video captions, editing rhythm or visual content. Private watch time, retention, demographics and conversion metrics require creator-authorised access and are outside this public pipeline release.
+Video OCR supports opening-text analysis only. Do not describe it as evidence of full-video captions, editing rhythm or visual content. Photo OCR declares `scope=photo_slides` and `coordinate=slide_index`, records the full slide count, and requires every slide to finish. A photo post's music duration is not its visual presentation duration. Private watch time, retention, demographics and conversion metrics require creator-authorised access and are outside this public pipeline release.
 
 ## Implementation sequence
 

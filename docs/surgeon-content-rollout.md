@@ -14,6 +14,10 @@ The worker enriches `endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon` 
 
 `RUN_SURGEON_ON_START=true` runs inventory, one bounded drain, and live verification during worker startup. The default is false. `SURGEON_MCP_BASE_URL` defaults to `https://mcp.docmap.co.uk`; the worker reads its existing `MCP_AUTH_TOKEN` binding and never logs its value. No token needs to be copied into a command or document.
 
+After initial reconciliation, `SURGEON_INVENTORY_ON_START=false` lets a restart resume queued work immediately; the daily discovery job continues normally. Bind the worker's `MCP_AUTH_TOKEN` to `${{TikTok MCP.MCP_AUTH_TOKEN}}` so its authenticated checks use the deployed reader's credential without copying a secret.
+
+The immutable marketing package pins faster-whisper 1.2.1 with PyAV 18.1.1. PyAV 19 removed `metadata_errors`, which that Whisper decoder still uses. CI runs a real PCM decoding regression test with the production media dependencies. Model initialization and inference failures have separate safe diagnostic codes.
+
 ## Scheduled jobs
 
 The scheduler explicitly uses UTC. Inventory runs at 08:30 UTC daily; the bounded drain runs every 30 minutes; full-inventory metrics run at minute 45 hourly; authenticated live checks run at 10:15 UTC daily. These jobs use a separate lock from the existing public metric jobs. Every outcome is persisted in `data_ingestion_runs`.
@@ -43,6 +47,8 @@ order by finished_at desc limit 20;
 ```
 
 Content responses retain the existing caption/transcript/OCR fields and add `enrichment.layers` for provenance and outcomes. A completed job means atomic persistence and readback succeeded. Failed or exhausted jobs remain visible. The comments tool returns fetched/eligible/returned counts, observed time, source URL, and whether its bounded sample exhausted the source; it ranks eligible comments after reviewing the whole observed sample.
+
+Photo posts use `ocr_scope=photo_slides` and `ocr_coordinate=slide_index`. Every observed slide must be processed, up to the provider's supported 35-slide cap. A music track may supply audio transcription, but neither its duration nor its timestamps describe the presentation timing of the slides. A missing video stream is not treated as an empty photo post.
 
 ## Pause and recovery
 
