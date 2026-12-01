@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import os
+import re
 
 import httpx
 
@@ -57,11 +58,11 @@ def _error_fields(exc):
 class CommentsEvidenceError(RuntimeError):
     def __init__(self, packet):
         self.details = {}
-        for key in ("status", "failure_code", "failure_stage", "failure_type"):
+        for key in ("status", "failure_code", "failure_stage", "failure_type", "failure_reason"):
             value = packet.get(key)
             if isinstance(value, str) and len(value) <= 100 and all(c.isalnum() or c == "_" for c in value):
                 self.details[f"comment_{key}"] = value
-        for key in ("fetched_count", "eligible_count", "returned_count", "failure_http_status"):
+        for key in ("fetched_count", "eligible_count", "returned_count", "failure_http_status", "review_attempts"):
             value = packet.get(key)
             if type(value) is int and value >= 0:
                 self.details[f"comment_{key}"] = value
@@ -142,15 +143,22 @@ def verify_live_acceptance(client, *, connection=None):
         _verify_docmap_timing_restore(client, connection, names)
         if not {"get_peer_content_batch_tool", "get_peer_top_comments_tool"} <= names:
             raise RuntimeError("required MCP tools missing")
+        selected = [value.strip() for value in os.getenv("SURGEON_ACCEPTANCE_VIDEO_IDS", "").split(",") if value.strip()]
+        if selected and (len(selected) != len(ACCOUNTS) or len(set(selected)) != len(selected)
+                         or any(not re.fullmatch(r"[0-9]{5,25}", value) for value in selected)):
+            raise RuntimeError("invalid configured acceptance identities")
         for account in ACCOUNTS:
+            vid = None
             try:
                 stage = "evidence"
                 rows = catalogue_rows(client, account)
+                if selected:
+                    rows = [row for row in rows if row["platform_post_id"] in selected]
                 candidates = [row for row in rows if all(
                     ((row.get("metadata") or {}).get("enrichment", {}).get("layers", {}).get(layer) or {}).get("status") == "present"
                     for layer in ("caption", "transcript", "ocr", "components"))]
                 if not candidates:
-                    outcomes[account] = {"status": "pending", "reason": "positive_evidence_clip_required"}
+                    outcomes[account] = {"status": "pending", "reason": "configured_evidence_clip_required" if selected else "positive_evidence_clip_required"}
                     continue
                 row = candidates[0]
                 vid, meta = row["platform_post_id"], row.get("metadata") or {}
@@ -191,9 +199,12 @@ def verify_live_acceptance(client, *, connection=None):
                         or {"username", "user", "author"} & set(comment)):
                         raise RuntimeError("invalid individual comments evidence")
                 outcomes[account] = {"status": "passed", "video_id": vid,
-                    "comment_sample_fetched": comments.get("fetched_count"), "comments_returned": comments.get("returned_count")}
+                    "comment_sample_fetched": comments.get("fetched_count"), "comments_returned": comments.get("returned_count"),
+                    "comment_review_attempts": comments.get("review_attempts")}
             except Exception as exc:
                 outcomes[account] = {"status": "failed", "stage": stage, **_error_fields(exc)}
+                if vid is not None:
+                    outcomes[account]["video_id"] = vid
     except Exception as exc:
         outcomes = {"status": "failed", "stage": stage, **_error_fields(exc)}
     finally:

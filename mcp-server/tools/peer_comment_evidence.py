@@ -40,6 +40,29 @@ not medical disclosures. Include every id, no duplicates, no other keys. Default
 """
 
 
+# Only these internally raised reasons can authorize a second full-sample review.
+REVIEW_RETRY_REASONS = frozenset({
+    'review_json_invalid', 'review_incomplete', 'review_schema_invalid',
+    'review_decisions_incomplete', 'review_decision_invalid', 'review_id_invalid',
+    'review_action_invalid', 'review_redaction_spans_invalid', 'review_redaction_span_invalid',
+    'review_redaction_offset_invalid', 'review_redaction_not_narrow', 'review_redaction_overlap',
+    'review_redaction_removes_comment', 'review_redaction_empty_content',
+    'review_unexpected_redactions',
+})
+REVIEW_REASONS = REVIEW_RETRY_REASONS | frozenset({
+    'review_sample_budget_exceeded', 'review_unconfigured', 'review_deadline_exhausted',
+})
+
+
+class ReviewValidationError(ValueError):
+    """A controlled reason; no provider message or comment text is accepted."""
+    def __init__(self, reason: str):
+        if reason not in REVIEW_REASONS:
+            raise ValueError('unknown review reason')
+        self.reason = reason
+        super().__init__(reason)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -54,7 +77,10 @@ def _failure_diagnostics(stage: str, error: Exception) -> dict[str, Any]:
         candidate = error.response.status_code
         if type(candidate) is int and 100 <= candidate <= 599:
             status = candidate
-    return {'failure_stage': stage, 'failure_type': safe_name, 'failure_http_status': status}
+    result = {'failure_stage': stage, 'failure_type': safe_name, 'failure_http_status': status}
+    if isinstance(error, ReviewValidationError) and error.reason in REVIEW_REASONS:
+        result['failure_reason'] = error.reason
+    return result
 
 
 def _get_page(video_id: str, cursor: int, timeout: float, deadline: float) -> dict[str, Any]:
@@ -148,72 +174,83 @@ def _collect(video_id: str, deadline: float) -> tuple[list[dict[str, Any]], dict
                       'sample_limit': PAGE_SIZE * MAX_PAGES}
 
 
-def _judge(comments: list[dict[str, Any]], timeout: float) -> dict[str, Any]:
+def _judge(comments: list[dict[str, Any]], timeout: float, correction_reason: str | None = None) -> dict[str, Any]:
     if sum(len(row['text']) for row in comments) > MAX_REVIEW_CHARS:
-        raise ValueError('full sample exceeds privacy review budget')
+        raise ReviewValidationError('review_sample_budget_exceeded')
     key = config.OPENROUTER_API_KEY
     if not key:
-        raise ValueError('privacy review unavailable')
+        raise ReviewValidationError('review_unconfigured')
     model = os.getenv('OPENROUTER_JUDGE_MODEL') or config.OPENROUTER_CHAT_MODEL
+    system = _REVIEW_SYSTEM
+    if correction_reason is not None:
+        if correction_reason not in REVIEW_RETRY_REASONS:
+            raise ValueError('invalid correction reason')
+        system += (f'\nA prior response failed validation: {correction_reason}. '
+                   'Review the ENTIRE input sample again. Include every input id exactly once, '
+                   'and include action and spans on every decision. Return no explanations. '
+                   'When offset accuracy is uncertain, reject that comment instead of redacting.')
     # Separate bounded client: the general client can retry and is not suitable here.
     with OpenAI(api_key=key, base_url='https://openrouter.ai/api/v1',
                 timeout=timeout, max_retries=0) as client:
         response = client.chat.completions.create(
             model=model, temperature=0, max_tokens=16000,
             response_format={'type': 'json_object'},
-            messages=[{'role': 'system', 'content': _REVIEW_SYSTEM},
+            messages=[{'role': 'system', 'content': system},
                       {'role': 'user', 'content': json.dumps(
                           [{'id': i, 'text': row['text']} for i, row in enumerate(comments)],
                           ensure_ascii=False)}],
         )
     if len(response.choices) != 1 or response.choices[0].finish_reason != 'stop':
-        raise ValueError('incomplete privacy review')
-    return json.loads(response.choices[0].message.content or '')
+        raise ReviewValidationError('review_incomplete')
+    try:
+        return json.loads(response.choices[0].message.content or '')
+    except (ValueError, TypeError):
+        raise ReviewValidationError('review_json_invalid') from None
 
 
 def _release(comments: list[dict[str, Any]], review: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(review, dict) or set(review) != {'decisions'}:
-        raise ValueError('invalid privacy review')
+        raise ReviewValidationError('review_schema_invalid')
     decisions = review['decisions']
     if not isinstance(decisions, list) or len(decisions) != len(comments):
-        raise ValueError('incomplete privacy review')
+        raise ReviewValidationError('review_decisions_incomplete')
     seen = set()
     eligible = []
     for decision in decisions:
         if not isinstance(decision, dict) or set(decision) != {'id', 'action', 'spans'}:
-            raise ValueError('invalid privacy decision')
+            raise ReviewValidationError('review_decision_invalid')
         index, action, spans = decision['id'], decision['action'], decision['spans']
         if type(index) is not int or not 0 <= index < len(comments) or index in seen:
-            raise ValueError('invalid privacy decision id')
+            raise ReviewValidationError('review_id_invalid')
         seen.add(index)
-        if action not in {'allow', 'reject', 'redact'} or not isinstance(spans, list):
-            raise ValueError('invalid privacy action')
+        if not isinstance(action, str) or action not in {'allow', 'reject', 'redact'} or not isinstance(spans, list):
+            raise ReviewValidationError('review_action_invalid')
         original = comments[index]['text']
         text = original
         if action == 'redact':
             if not 1 <= len(spans) <= 5:
-                raise ValueError('invalid redaction spans')
+                raise ReviewValidationError('review_redaction_spans_invalid')
             ordered = []
             for span in spans:
                 if not isinstance(span, dict) or set(span) != {'start', 'end'}:
-                    raise ValueError('invalid redaction span')
+                    raise ReviewValidationError('review_redaction_span_invalid')
                 start, end = span['start'], span['end']
                 if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
-                    raise ValueError('invalid redaction offset')
+                    raise ReviewValidationError('review_redaction_offset_invalid')
                 if end - start > 120:
-                    raise ValueError('redaction is not narrow')
+                    raise ReviewValidationError('review_redaction_not_narrow')
                 ordered.append((start, end))
             ordered.sort()
             if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
-                raise ValueError('overlapping redactions')
+                raise ReviewValidationError('review_redaction_overlap')
             if sum(end-start for start, end in ordered) >= len(original):
-                raise ValueError('redaction removes entire comment')
+                raise ReviewValidationError('review_redaction_removes_comment')
             for start, end in reversed(ordered):
                 text = text[:start] + '[redacted]' + text[end:]
             if not ''.join(original[a:b] for a, b in _unredacted(len(original), ordered)).strip():
-                raise ValueError('redaction leaves no content')
+                raise ReviewValidationError('review_redaction_empty_content')
         elif spans:
-            raise ValueError('unexpected redactions')
+            raise ReviewValidationError('review_unexpected_redactions')
         if action != 'reject' and text.strip():
             eligible.append({**comments[index], 'text': text, 'redacted': action == 'redact',
                              '_index': index})
@@ -241,7 +278,7 @@ def get_peer_top_comments(account: str, video_id: str, limit: int = 15) -> dict[
     base = {'account': account, 'video_id': video_id, 'owner_scope': f'peer:{account}',
             'source': SOURCE, 'source_video_url': source_url, 'observed_at': None,
             'reviewed_at': None, 'fetched_count': None, 'eligible_count': None,
-            'returned_count': 0, 'comments': [],
+            'returned_count': 0, 'comments': [], 'review_attempts': 0,
             'sample_note': 'Bounded public top-level sample; not exhaustive or representative '
                            'of audience sentiment. Ranked by observed likes after privacy review.'}
     try:
@@ -263,13 +300,27 @@ def get_peer_top_comments(account: str, video_id: str, limit: int = 15) -> dict[
     if not comments:
         return {**base, 'status': 'ok', 'eligible_count': 0}
     try:
-        remaining = min(REVIEW_SECONDS, start + FETCH_SECONDS + REVIEW_SECONDS - time.monotonic())
-        if remaining <= 0:
-            raise TimeoutError('review budget exhausted')
-        review = _judge(comments, remaining)
-        if time.monotonic() > start + FETCH_SECONDS + REVIEW_SECONDS:
-            raise TimeoutError('review budget exhausted')
-        eligible = _release(comments, review)
+        # Both attempts share the original review and overall request budgets.
+        review_deadline = min(time.monotonic() + REVIEW_SECONDS,
+                              start + FETCH_SECONDS + REVIEW_SECONDS)
+        correction_reason = None
+        for attempt in range(2):
+            remaining = review_deadline - time.monotonic()
+            if remaining <= 0:
+                raise ReviewValidationError('review_deadline_exhausted')
+            base['review_attempts'] += 1
+            try:
+                review = (_judge(comments, remaining) if correction_reason is None else
+                          _judge(comments, remaining, correction_reason))
+                if time.monotonic() >= review_deadline:
+                    raise ReviewValidationError('review_deadline_exhausted')
+                eligible = _release(comments, review)
+                break
+            except ReviewValidationError as exc:
+                # No failed-attempt text is released or sent back as model instructions.
+                if attempt or exc.reason not in REVIEW_RETRY_REASONS:
+                    raise
+                correction_reason = exc.reason
         eligible.sort(key=lambda row: (-row['likes'], row['_index']))
         released = [{k: v for k, v in row.items() if k != '_index'} for row in eligible[:limit]]
         for row in released:

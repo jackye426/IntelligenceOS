@@ -305,6 +305,79 @@ def _validate_segments(segments, transcript: str, duration: float) -> list[dict]
     return clean
 
 
+def _final_alignment_eligible(segments, transcript: str, duration: float) -> bool:
+    """Only an otherwise valid recording with one excessive final tail qualifies."""
+    if not isinstance(segments, list) or not segments or not isinstance(transcript, str):
+        return False
+    previous = -1.0
+    for index, row in enumerate(segments):
+        if not isinstance(row, dict):
+            return False
+        start, end, text = _number(row.get("start")), _number(row.get("end")), row.get("text")
+        if (start is None or end is None or not 0 <= start < duration or end <= start
+                or start < previous or not isinstance(text, str) or not text.strip()):
+            return False
+        if index < len(segments) - 1 and end > duration:
+            return False
+        previous = start
+    return (_number(segments[-1]["end"]) - duration > ASR_FINAL_TAIL_TOLERANCE_SECONDS
+            and " ".join(row["text"].strip() for row in segments) == transcript.strip())
+
+
+def _repair_final_word_alignment(segments, transcript: str, duration: float, aligned_final: dict) -> list[dict]:
+    """Retain text and earlier segments; recover only a word-verified final bound."""
+    if not _final_alignment_eligible(segments, transcript, duration) or not isinstance(aligned_final, dict):
+        raise EnrichmentError("invalid_transcript_timing")
+    original = segments[-1]
+    normalize = lambda value: re.sub(r"\s+", " ", value).strip()
+    aligned_text = aligned_final.get("text")
+    words = aligned_final.get("words")
+    if (not isinstance(aligned_text, str) or normalize(aligned_text) != normalize(original["text"])
+            or not isinstance(words, list) or not words):
+        raise EnrichmentError("word_alignment_text_mismatch")
+    verified = []
+    previous_start = previous_end = -1.0
+    for word in words:
+        if not isinstance(word, dict):
+            raise EnrichmentError("invalid_word_alignment")
+        start, end, text = _number(word.get("start")), _number(word.get("end")), word.get("word")
+        if (start is None or end is None or not 0 <= start <= end <= duration
+                or start < previous_start or end < previous_end
+                or not isinstance(text, str) or not text.strip()):
+            raise EnrichmentError("invalid_word_alignment")
+        verified.append({"start": start, "end": end, "word": text})
+        previous_start, previous_end = start, end
+    if normalize("".join(word["word"] for word in verified)) != normalize(original["text"]):
+        raise EnrichmentError("word_alignment_text_mismatch")
+    if segments[:-1] and verified[0]["start"] < max(_number(row["end"]) for row in segments[:-1]):
+        raise EnrichmentError("word_alignment_crosses_previous_segment")
+    repaired = [dict(row) for row in segments]
+    repaired[-1].update({"start": verified[0]["start"], "end": verified[-1]["end"]})
+    validated = _validate_segments(repaired, transcript, duration)
+    validated[-1].update({"model_start": _number(original["start"]), "model_end": _number(original["end"]),
+        "timing_adjustment": "word_aligned_final_segment", "alignment_words": verified})
+    return validated
+
+
+def _align_final_segment(asr, model_size: str, media: Path) -> dict:
+    """A second pass with the same cached model/options, adding word alignment."""
+    try:
+        generated, _ = asr._get_model(model_size).transcribe(str(media), language="en", beam_size=5,
+            condition_on_previous_text=True, vad_filter=False, word_timestamps=True)
+        final = None
+        for segment in generated:
+            final = {"text": segment.text.strip(), "words": [
+                {"start": word.start, "end": word.end, "word": word.word}
+                for word in (segment.words or [])]}
+        if final is None:
+            raise EnrichmentError("word_alignment_empty")
+        return final
+    except EnrichmentError:
+        raise
+    except Exception as exc:
+        raise _asr_error("word_alignment", exc) from None
+
+
 def _asr_error(stage: str, error: Exception) -> EnrichmentError:
     """Classify internally, releasing no exception message, URL, or response body."""
     name = re.sub(r"[^a-z0-9_]", "", type(error).__name__.lower())[:48] or "exception"
@@ -429,7 +502,15 @@ def _transcript(path: Path, media: Path, payload: dict, details: dict, video_id:
     finally:
         asr.is_garbage_transcript = original_filter
     original_segments = segments
-    segments = _validate_segments(segments, text, details["duration_sec"])
+    word_aligned = False
+    try:
+        segments = _validate_segments(segments, text, details["duration_sec"])
+    except EnrichmentError as exc:
+        if exc.reason != "invalid_transcript_timing" or not _final_alignment_eligible(segments, text, details["duration_sec"]):
+            raise
+        aligned_final = _align_final_segment(asr, config.WHISPER_MODEL, media)
+        segments = _repair_final_word_alignment(segments, text, details["duration_sec"], aligned_final)
+        word_aligned = True
     timing_adjusted = any(original.get("end") != normalized["end"]
                           for original, normalized in zip(original_segments, segments))
     status = "present" if segments else "not_present"
@@ -437,7 +518,8 @@ def _transcript(path: Path, media: Path, payload: dict, details: dict, video_id:
             "metadata": {"transcript_segments": segments, "transcript_status": status},
             "provenance": {"source": "faster_whisper", "model": config.WHISPER_MODEL,
                            "language": "en",
-                           "reason": ("speech_detected_boundary_normalized" if timing_adjusted else "speech_detected")
+                           "reason": ("speech_detected_word_aligned_final_segment" if word_aligned
+                                      else "speech_detected_boundary_normalized" if timing_adjusted else "speech_detected")
                            if segments else "no_usable_speech", **details}}
 
 
@@ -472,8 +554,16 @@ def _component_completion(system: str, user: str, model: str) -> str:
                     timeout=60, max_retries=0)
     try:
         reply = client.chat.completions.create(model=model, messages=[
-            {"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=4000)
-        content = reply.choices[0].message.content if reply.choices else None
+            {"role": "system", "content": system}, {"role": "user", "content": user}],
+            max_tokens=8000, response_format={"type": "json_object"})
+        if len(reply.choices) != 1:
+            raise EnrichmentError("components_response_incomplete")
+        choice = reply.choices[0]
+        if choice.finish_reason == "length":
+            raise EnrichmentError("components_response_truncated")
+        if choice.finish_reason != "stop" or getattr(choice.message, "refusal", None):
+            raise EnrichmentError("components_response_incomplete")
+        content = choice.message.content
     finally:
         client.close()
     if not isinstance(content, str) or not content.strip():

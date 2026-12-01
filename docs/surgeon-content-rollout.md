@@ -11,13 +11,14 @@ catalogue-wide completion is open.
 
 | Release evidence | Observed result |
 | --- | --- |
-| Application / MCP source | `d97ae690e7de5e4cc1d91cbedd64519281d3d08b` |
+| Application / MCP source | `a4b9f67d066688d410951638ac714a8201722974` |
 | Installed immutable marketing package | `81a05b2b0b9900be621d98c97e912f7b0e9eb7fc` |
 | Evidence / inventory version | `1`; migrations 018 and 019 applied |
 | Authenticated canary acceptance | All three accounts passed through live MCP at **23:18:32 UTC** |
 | Full rollout configuration | Accepted at **23:22:59 UTC**; `SURGEON_ENRICHMENT_ROLLOUT=full`, 24 jobs per run |
-| Full worker deployment | `d8ae7d24-a199-4ecd-8d9f-8eff9f757ca4`, terminal `SUCCESS` at **23:24:03 UTC** |
-| Runtime confirmation | `surgeon_runtime_preflight` succeeded at **23:24:25 UTC**, reporting full rollout and the application/package commits above |
+| Initial full worker deployment | `d8ae7d24-a199-4ecd-8d9f-8eff9f757ca4`, terminal `SUCCESS` at **23:24:03 UTC** |
+| Final worker / MCP deployment | `e302203f-2aad-4143-a12f-d5ef0f2470ca` / `31fd52c1-2b64-435c-9ec7-ce160ca7d6e3`, both terminal `SUCCESS` at **23:30:05 UTC** |
+| Runtime confirmation | `surgeon_runtime_preflight` succeeded at **23:30:27 UTC**, reporting full rollout and the application/package commits above; live MCP health reports the same application commit |
 | Reconciled known inventory | **446 posts:** Simon 11, Lee 382, robotic surgeon 53; all three inventory runs reported complete current public listings |
 
 A production queue snapshot at approximately **23:26 UTC** showed completed layer jobs
@@ -25,8 +26,8 @@ of Lee 9, Simon 9 and the robotic surgeon 8, with one additional job processing.
 remaining jobs were pending; none were in retry or failed state at that snapshot.
 The 26 completions exceed the original 12 canary layer jobs, confirming that full
 backfill is processing all three accounts. These are layer-job counts, not completed
-post counts. Final local validation passed 230 worker tests with all Postgres integration
-enabled and no skips, 139 MCP tests, 157 marketing-pipeline tests, and three SQL checks.
+post counts. Final local validation passed 262 worker tests with all Postgres integration
+enabled and no skips, 148 MCP tests, 157 marketing-pipeline tests, and three SQL checks.
 
 The first full startup drain finished at **23:27:15 UTC**: **24 attempted, 23 completed,
 1 failed**. Lee video `7692816388234202398` failed component extraction with
@@ -37,9 +38,15 @@ retry and completion of the remaining work.
 An independent SQL check joined both public metric snapshot views by platform,
 account, owner scope and video ID: **442 of 446** known posts had a public snapshot
 within 48 hours. Coverage was Simon **11/11**, robotic surgeon **53/53**, and Lee
-**378/382**. Four known Lee IDs still had no snapshot. The recurring full-inventory
-metrics sweep is enabled; these four gaps keep the inventory-wide freshness gate open.
-This aggregate does not by itself verify resolution of each gap in Lee's initial cohort.
+**378/382**. The four missing Lee snapshots were independently checked with two bounded
+metadata probes and TikTok's structured public-page response. TikTok reported `10204`
+with `status_deleted` for `7606328197503880478` and `7670542664466468127`, and
+`status_self_see` for `7531047109525540127` and `7682741960267812126`. No media or public
+counters were returned. These are source-reported deletion/restriction outcomes,
+not zero counts. The observations are persisted in `surgeon_public_accessibility_review`
+at **23:30:34 UTC**. The recurring metrics sweep remains enabled; historical counts
+for these four posts cannot be reconstructed from this observation. The sustained
+freshness gate remains open during the production observation period.
 
 The inventory preserves the original 175 stored posts and the recoverable historical
 Lee seed. Its 446 known IDs are the release denominator; this does not establish that
@@ -86,6 +93,18 @@ legacy inconsistencies require source comparison; they are not certified alignme
 Fresh surgeon canary timings passed the new timing validation. Artifact-source
 provenance and manual alignment review remain open. Surgeon collectors use isolated temporary paths;
 this repair does not certify the remaining DocMap backlog.
+
+The owned timing readback passed through authenticated `get_tiktok_video_tool` at
+**23:33:13 UTC**, returning 19 exact stored segments and the unchanged legacy-alignment
+warning. A later peer check exposed a 52-comment review validation failure and a
+127.613991-second robotic-surgeon clip with a coarse final ASR end at 129.46 seconds.
+These failures remained visible. The follow-up implementation adds one full-sample
+review correction within the original 30-second budget, and a word-alignment pass only
+for an otherwise valid final segment whose exact words match. Its observed aligned end
+was 127.46 seconds; original text, previous segments and coarse model bounds are retained.
+Component extraction requests JSON and an 8,000-token budget, rejecting incomplete output.
+`SURGEON_ACCEPTANCE_VIDEO_IDS` pins the three live verification targets, including the
+larger Lee comment sample, so later enrichment cannot silently substitute another clip.
 
 Still required before completion:
 

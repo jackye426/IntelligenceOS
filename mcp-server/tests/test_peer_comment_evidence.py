@@ -183,7 +183,7 @@ def test_duplicate_review_ids_fail_closed():
 
 def test_oversized_full_sample_fails_before_judge_request(monkeypatch):
     monkeypatch.setattr(pc, 'OpenAI', lambda **_: pytest.fail('review budget must precede request'))
-    with pytest.raises(ValueError, match='review budget'):
+    with pytest.raises(pc.ReviewValidationError, match='review_sample_budget_exceeded'):
         pc._judge([{'text':'x'*(pc.MAX_REVIEW_CHARS+1)}], 30)
 
 
@@ -265,5 +265,131 @@ def test_review_validation_failure_reports_safe_type_without_raw_comment(monkeyp
     monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':'private text','likes':3,'created_at':None}]))
     monkeypatch.setattr(pc,'_judge',lambda *_:{'decisions':[]})
     result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
-    assert result['failure_stage']=='review' and result['failure_type']=='ValueError'
+    assert result['failure_stage']=='review' and result['failure_type']=='ReviewValidationError'
+    assert result['failure_reason']=='review_decisions_incomplete'
+    assert result['review_attempts']==2
     assert result['failure_http_status'] is None and 'private text' not in str(result)
+
+
+def test_schema_retry_reviews_entire_52_comment_sample_before_ranking(monkeypatch, scoped):
+    rows=[{'text':f'General content comment {i}','likes':i,'created_at':None} for i in range(52)]
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample(rows))
+    calls=[]
+    def judge(comments,timeout,correction_reason=None):
+        calls.append((deepcopy(comments),timeout,correction_reason))
+        if len(calls)==1:
+            return {'decisions':[{'id':i,'action':'allow','spans':[]} for i in range(51)]}
+        return allow_all(comments,timeout)
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['status']=='ok' and result['review_attempts']==2
+    assert result['fetched_count']==result['eligible_count']==52
+    assert result['returned_count']==15 and result['comments'][0]['likes']==51
+    assert len(calls)==2 and calls[0][0]==calls[1][0]==rows
+    assert calls[0][2] is None and calls[1][2]=='review_decisions_incomplete'
+    assert 0<calls[1][1]<=calls[0][1]<=30
+
+
+def test_repeated_offset_failures_return_no_comments_and_controlled_reason(monkeypatch, scoped):
+    rows=[{'text':'UNRELEASED PRIVATE COMMENT','likes':100,'created_at':None},
+          {'text':'General explanation','likes':1,'created_at':None}]
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample(rows))
+    calls=[]
+    def judge(comments,timeout,correction_reason=None):
+        calls.append((deepcopy(comments),correction_reason))
+        return {'decisions':[{'id':0,'action':'allow','spans':[]},
+            {'id':1,'action':'redact','spans':[{'start':200,'end':300}]}]}
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['status']=='processing_failed' and result['review_attempts']==2
+    assert result['failure_reason']=='review_redaction_offset_invalid'
+    assert result['fetched_count']==2 and result['comments']==[]
+    assert result['returned_count']==0 and result['eligible_count'] is None
+    assert len(calls)==2 and all(c[0]==rows for c in calls)
+    assert 'UNRELEASED PRIVATE' not in str(result)
+
+
+def test_both_review_attempts_share_original_30_second_budget(monkeypatch, scoped):
+    from types import SimpleNamespace
+    tick=[0.0]
+    monkeypatch.setattr(pc,'time',SimpleNamespace(monotonic=lambda:tick[0]))
+    rows=[{'text':'General explanation','likes':1,'created_at':None}]
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample(rows))
+    timeouts=[]
+    def judge(comments,timeout,correction_reason=None):
+        timeouts.append(timeout)
+        if len(timeouts)==1:
+            tick[0]+=20
+            return {'decisions':[]}
+        tick[0]+=9
+        return allow_all(comments,timeout)
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert result['status']=='ok' and result['review_attempts']==2
+    assert timeouts==[30,10]
+
+
+def test_review_budget_expiry_prevents_second_call(monkeypatch, scoped):
+    from types import SimpleNamespace
+    tick=[0.0]
+    monkeypatch.setattr(pc,'time',SimpleNamespace(monotonic=lambda:tick[0]))
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':'private','likes':1,'created_at':None}]))
+    calls=[]
+    def judge(comments,timeout,correction_reason=None):
+        calls.append(timeout)
+        tick[0]=31
+        return {'decisions':[]}
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert len(calls)==1 and result['review_attempts']==1
+    assert result['failure_reason']=='review_deadline_exhausted' and result['comments']==[]
+
+
+def test_second_response_after_deadline_is_not_released(monkeypatch, scoped):
+    from types import SimpleNamespace
+    tick=[0.0]
+    monkeypatch.setattr(pc,'time',SimpleNamespace(monotonic=lambda:tick[0]))
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':'private','likes':1,'created_at':None}]))
+    calls=[]
+    def judge(comments,timeout,correction_reason=None):
+        calls.append(timeout)
+        tick[0]+=20 if len(calls)==1 else 11
+        return {'decisions':[]} if len(calls)==1 else allow_all(comments,timeout)
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert len(calls)==2 and result['failure_reason']=='review_deadline_exhausted'
+    assert result['comments']==[] and result['returned_count']==0
+
+
+@pytest.mark.parametrize('error',[TimeoutError('secret private text'),ValueError('review_schema_invalid')])
+def test_arbitrary_provider_failure_never_authorizes_retry_or_reason(monkeypatch,scoped,error):
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':'secret','likes':1,'created_at':None}]))
+    calls=[]
+    def judge(*_):
+        calls.append(1)
+        raise error
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert len(calls)==1 and result['review_attempts']==1
+    assert 'failure_reason' not in result and result['comments']==[]
+    assert 'secret' not in str(result)
+
+
+def test_review_auth_failure_is_not_retried(monkeypatch,scoped):
+    import httpx
+    from openai import AuthenticationError
+    monkeypatch.setattr(pc,'_collect',lambda *_:sample([{'text':'secret','likes':1,'created_at':None}]))
+    calls=[]
+    response=httpx.Response(401,request=httpx.Request('POST','https://provider.fixture'))
+    def judge(*_):
+        calls.append(1)
+        raise AuthenticationError('secret',response=response,body={'secret':'secret'})
+    monkeypatch.setattr(pc,'_judge',judge)
+    result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
+    assert len(calls)==1 and result['failure_http_status']==401
+    assert 'failure_reason' not in result and result['comments']==[]
+
+
+def test_invalid_reason_cannot_embed_comment_text():
+    with pytest.raises(ValueError,match='unknown review reason'):
+        pc.ReviewValidationError('private comment text')

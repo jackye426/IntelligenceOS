@@ -3,11 +3,91 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from types import SimpleNamespace
 import urllib.error
 
 import pytest
 
 import peer_enrichment_collect as collector
+
+
+def _fake_component_provider(monkeypatch, *, content='{"hook": "example"}',
+                             finish="stop", refusal=None, choices=None, error=None):
+    from marketing_pipeline import config
+    import openai
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "fixture-key")
+    observed = {"closed": False}
+    if choices is None:
+        choices = [SimpleNamespace(finish_reason=finish,
+                   message=SimpleNamespace(content=content, refusal=refusal))]
+    def create(**kwargs):
+        observed["request"] = kwargs
+        if error:
+            raise error
+        return SimpleNamespace(choices=choices)
+    def close():
+        observed["closed"] = True
+    def constructor(**kwargs):
+        observed["client"] = kwargs
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=close)
+    monkeypatch.setattr(openai, "OpenAI", constructor)
+    return observed
+
+
+def test_component_completion_requests_bounded_json_and_requires_complete_choice(monkeypatch):
+    observed = _fake_component_provider(monkeypatch)
+    assert collector._component_completion("system", "user", "configured-model") == '{"hook": "example"}'
+    assert observed["request"]["model"] == "configured-model"
+    assert observed["request"]["max_tokens"] == 8000
+    assert observed["request"]["response_format"] == {"type": "json_object"}
+    assert observed["client"]["timeout"] == 60 and observed["client"]["max_retries"] == 0
+    assert observed["closed"] is True
+
+
+@pytest.mark.parametrize("finish,expected", [
+    ("length", "components_response_truncated"),
+    ("content_filter", "components_response_incomplete"),
+    ("tool_calls", "components_response_incomplete"),
+    (None, "components_response_incomplete"),
+])
+def test_component_completion_rejects_unfinished_responses_without_exposing_text(monkeypatch, finish, expected):
+    observed = _fake_component_provider(monkeypatch, finish=finish, content="private-provider-text")
+    with pytest.raises(collector.EnrichmentError) as failure:
+        collector._component_completion("system", "user", "configured-model")
+    assert str(failure.value) == expected
+    assert "private-provider-text" not in str(failure.value)
+    assert observed["closed"] is True
+
+
+@pytest.mark.parametrize("content", [None, "", "   "])
+def test_component_completion_empty_stopped_response_remains_failure(monkeypatch, content):
+    observed = _fake_component_provider(monkeypatch, content=content)
+    with pytest.raises(collector.EnrichmentError, match="components_response_empty"):
+        collector._component_completion("system", "user", "configured-model")
+    assert observed["closed"] is True
+
+
+def test_component_completion_refusal_is_not_absent_content(monkeypatch):
+    observed = _fake_component_provider(monkeypatch, refusal="provider refusal")
+    with pytest.raises(collector.EnrichmentError, match="components_response_incomplete"):
+        collector._component_completion("system", "user", "configured-model")
+    assert observed["closed"] is True
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_component_completion_requires_exactly_one_choice(monkeypatch, count):
+    choices = [SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="{}", refusal=None))] * count
+    observed = _fake_component_provider(monkeypatch, choices=choices)
+    with pytest.raises(collector.EnrichmentError, match="components_response_incomplete"):
+        collector._component_completion("system", "user", "configured-model")
+    assert observed["closed"] is True
+
+
+def test_component_completion_provider_error_closes_client_without_retry(monkeypatch):
+    observed = _fake_component_provider(monkeypatch, error=TimeoutError("fixture timeout"))
+    with pytest.raises(TimeoutError):
+        collector._component_completion("system", "user", "configured-model")
+    assert observed["client"]["max_retries"] == 0 and observed["closed"] is True
 
 
 @pytest.fixture(autouse=True)

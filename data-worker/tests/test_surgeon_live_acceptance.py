@@ -86,6 +86,20 @@ def test_all_three_accounts_pass_only_after_live_evidence_and_comments_readback(
     assert 'preserved transcript' not in str(run) and 'Clear general explanation' not in str(run)
 
 
+def test_configured_acceptance_ids_are_read_back_without_substituting_another_clip(monkeypatch):
+    rows=candidates()
+    monkeypatch.setenv('SURGEON_ACCEPTANCE_VIDEO_IDS','12345,12346,99999')
+    connection=Connection(rows)
+    result=live.verify_live_acceptance(DB(rows),connection=connection)
+    assert result['status']=='incomplete'
+    assert result['accounts']['endobowelsurgeon']['status']=='passed'
+    assert result['accounts']['drleewarren']['status']=='passed'
+    assert result['accounts']['robotic.endosurgeon']=={
+        'status':'pending','reason':'configured_evidence_clip_required'}
+    assert all(call.get('params',{}).get('arguments',{}).get('account')!='robotic.endosurgeon'
+               for call in connection.calls)
+
+
 def test_comment_failure_audit_keeps_status_codes_without_private_content():
     rows=candidates()
     def alter(name,account,packet):
@@ -101,6 +115,24 @@ def test_comment_failure_audit_keeps_status_codes_without_private_content():
         assert failure['comment_failure_http_status']==403
         assert failure['comment_failure_stage']=='fetch'
     assert 'PRIVATE_PROVIDER_BODY' not in str(result) and 'PRIVATE_COMMENT' not in str(result)
+
+
+def test_review_validation_audit_retains_safe_reason_attempt_count_and_video_id():
+    rows=candidates()
+    def alter(name,account,packet):
+        if name=='get_peer_top_comments_tool':
+            packet.update(status='processing_failed',failure_code='privacy_review_failed',
+                          failure_stage='review',failure_type='ReviewValidationError',
+                          failure_reason='review_redaction_offset_invalid',review_attempts=2,
+                          comments=[],returned_count=0)
+        return packet
+    result=live.verify_live_acceptance(DB(rows),connection=Connection(rows,alter=alter))
+    for index,account in enumerate(live.ACCOUNTS):
+        failure=result['accounts'][account]
+        assert failure['video_id']==str(12345+index)
+        assert failure['comment_failure_reason']=='review_redaction_offset_invalid'
+        assert failure['comment_review_attempts']==2
+        assert failure['comment_status']=='processing_failed'
 
 
 def test_live_401_is_incomplete_and_records_no_passed_account():
@@ -130,6 +162,7 @@ def test_live_packet_must_match_persisted_evidence(field,bad_value):
     result=live.verify_live_acceptance(DB(rows),connection=Connection(rows,alter=alter))
     assert result['status']=='incomplete'
     assert result['accounts']['endobowelsurgeon']['status']=='failed'
+    assert result['accounts']['endobowelsurgeon']['video_id']=='12345'
     assert all(result['accounts'][account]['status']=='passed' for account in live.ACCOUNTS[1:])
 
 

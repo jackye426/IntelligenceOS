@@ -59,15 +59,18 @@ is unresolved until a successful retry.
 Authenticated live acceptance passed for all three accounts again at **23:27:38 UTC**.
 It read Simon's newly enriched existing catalogue video `7711429459957632278`, including
 a successfully reviewed sample with 0 returned / 1 fetched comment. This is backfill
-readback; the new-to-catalogue gate remains open. Final local validation passed 230 worker
-tests with all Postgres integration enabled and no skips, 139 MCP tests, 157 pipeline
+readback; the new-to-catalogue gate remains open. Final local validation passed 262 worker
+tests with all Postgres integration enabled and no skips, 148 MCP tests, 157 pipeline
 tests, and three SQL checks.
 
 Independent SQL joined both public metric snapshot views on full identity and found
 **442/446** known posts with snapshots captured within 48 hours: Simon **11/11**, robotic
-surgeon **53/53**, and Lee **378/382**. Four known Lee IDs still lack a snapshot. The
-recurring full-inventory metrics sweep is enabled, but the full freshness gate remains
-open. This aggregate does not establish that every gap in Lee's original cohort is resolved.
+surgeon **53/53**, and Lee **378/382**. The four snapshot-less Lee posts were independently
+checked: TikTok explicitly reported two deleted and two self-only restricted posts,
+without media or public counters. Exact IDs/statuses are recorded in the rollout
+document and the production `surgeon_public_accessibility_review` audit. They remain
+known inventory entries, with unknown public counts. The recurring full-inventory
+metrics sweep is enabled; sustained freshness remains open during observation.
 
 The original DocMap 205-row caption/transcript/metadata digest,
 `9a392657b60a3ed1220b63aed6f82188`, remained unchanged through surgeon-only canary
