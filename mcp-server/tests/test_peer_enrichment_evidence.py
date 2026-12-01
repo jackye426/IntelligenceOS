@@ -130,6 +130,8 @@ def photo_post():
 
 def test_photo_packet_uses_complete_slide_indices_never_video_seconds(monkeypatch):
     row = photo_post()
+    row["format"] = "video"
+    row["metrics"]["duration_sec"] = 60
     serve(monkeypatch, [row])
     packet = main.get_peer_content_batch_tool("robotic.endosurgeon", ["123456"])["posts"][0]
     assert packet["ocr_scope"] == "photo_slides"
@@ -137,6 +139,9 @@ def test_photo_packet_uses_complete_slide_indices_never_video_seconds(monkeypatc
     assert packet["ocr_frames"] == [0, 1]
     assert packet["ocr_slide_count"] == 2
     assert packet["ocr_sampling_complete"] is True
+    assert packet["format"] == "photo_slideshow"
+    assert packet["duration_sec"] is None
+    assert packet["transcript_segments"] == row["metadata"]["transcript_segments"]
     assert packet["ocr_results"] == row["metadata"]["ocr_evidence"]["results"]
     assert "all observed photo slides" in packet["ocr_note"]
     assert "not seconds" in packet["ocr_note"]
@@ -177,10 +182,14 @@ def test_malformed_photo_evidence_is_excluded_and_reports_processing_failure(mon
 
 def test_video_ocr_retains_opening_scope_and_elapsed_seconds(monkeypatch):
     row = evidence_post("endobowelsurgeon")
+    row["format"] = "talking_head"
+    row["metrics"]["duration_sec"] = 30
     serve(monkeypatch, [row])
     packet = pl.get_peer_content_batch("endobowelsurgeon", ["123456"])["posts"][0]
     assert packet["ocr_scope"] == "opening_frames"
     assert packet["ocr_coordinate"] == "seconds"
+    assert packet["format"] == "talking_head"
+    assert packet["duration_sec"] == 30
     assert packet["ocr_frames"] == [0, 0.5, 1, 2]
     assert packet["ocr_results"] == [{"second": 0, "text": "Opening text"}]
     assert "hook timestamps" in packet["ocr_note"]

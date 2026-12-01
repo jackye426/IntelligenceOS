@@ -740,13 +740,16 @@ def get_peer_content_batch(
             meta = row.get("metadata") or {}
             hook_detail = meta.get("hook_detail") or {}
             components = meta.get("components") if isinstance(meta.get("components"), dict) else None
+            ocr_packet = _ocr_packet(meta)
+            photo = ocr_packet["ocr_scope"] == "photo_slides"
+            valid_photo = photo and ocr_packet["ocr_sampling_complete"]
             packet: dict[str, Any] = {
                 "video_id": vid,
                 "post_url": row.get("post_url"),
                 "posted_at": row.get("posted_at"),
                 "era": eras.get(vid),
-                "duration_sec": _num_or_none((row.get("metrics") or {}).get("duration_sec")),
-                "format": row.get("format"),
+                "duration_sec": None if photo else _num_or_none((row.get("metrics") or {}).get("duration_sec")),
+                "format": "photo_slideshow" if valid_photo else row.get("format"),
                 "caption": row.get("caption"),
                 "title": row.get("title"),
                 "hook": row.get("hook"),
@@ -754,7 +757,7 @@ def get_peer_content_batch(
                 "spoken_hook": hook_detail.get("spoken_hook"),
                 "onscreen_hook": hook_detail.get("onscreen_hook"),
                 "caption_hook": hook_detail.get("caption_hook"),
-                **_ocr_packet(meta),
+                **ocr_packet,
                 "metrics": row.get("metrics") or {},
                 "metrics_provenance": row.get("metrics_provenance"),
                 "enrichment": _enrichment_evidence(row),

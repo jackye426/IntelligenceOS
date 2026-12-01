@@ -2,6 +2,101 @@
 
 The worker enriches `endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon` through a backend-only Postgres queue. Apply `sql/018_surgeon_content_enrichment.sql` and `sql/019_surgeon_photo_slide_evidence.sql` before enabling the full backlog. Public metrics remain in the existing snapshot tables. Comments are fetched and reviewed through `get_peer_top_comments_tool`, without a raw-comment archive.
 
+## Production release record — 1 December 2026
+
+**Status:** The authenticated three-account canary passed. Full backfill is enabled;
+its first startup batch finished with 23 completed layer jobs and one failed attempt
+queued for retry. Independent queue counts confirm backfill beyond the canaries;
+catalogue-wide completion is open.
+
+| Release evidence | Observed result |
+| --- | --- |
+| Application / MCP source | `d97ae690e7de5e4cc1d91cbedd64519281d3d08b` |
+| Installed immutable marketing package | `81a05b2b0b9900be621d98c97e912f7b0e9eb7fc` |
+| Evidence / inventory version | `1`; migrations 018 and 019 applied |
+| Authenticated canary acceptance | All three accounts passed through live MCP at **23:18:32 UTC** |
+| Full rollout configuration | Accepted at **23:22:59 UTC**; `SURGEON_ENRICHMENT_ROLLOUT=full`, 24 jobs per run |
+| Full worker deployment | `d8ae7d24-a199-4ecd-8d9f-8eff9f757ca4`, terminal `SUCCESS` at **23:24:03 UTC** |
+| Runtime confirmation | `surgeon_runtime_preflight` succeeded at **23:24:25 UTC**, reporting full rollout and the application/package commits above |
+| Reconciled known inventory | **446 posts:** Simon 11, Lee 382, robotic surgeon 53; all three inventory runs reported complete current public listings |
+
+A production queue snapshot at approximately **23:26 UTC** showed completed layer jobs
+of Lee 9, Simon 9 and the robotic surgeon 8, with one additional job processing. The
+remaining jobs were pending; none were in retry or failed state at that snapshot.
+The 26 completions exceed the original 12 canary layer jobs, confirming that full
+backfill is processing all three accounts. These are layer-job counts, not completed
+post counts. Final local validation passed 230 worker tests with all Postgres integration
+enabled and no skips, 139 MCP tests, 157 marketing-pipeline tests, and three SQL checks.
+
+The first full startup drain finished at **23:27:15 UTC**: **24 attempted, 23 completed,
+1 failed**. Lee video `7692816388234202398` failed component extraction with
+`invalid_components_response` on attempt 1 and was queued to retry at **23:32:10 UTC**.
+Its successful raw layers remain preserved. The backlog still requires a successful
+retry and completion of the remaining work.
+
+An independent SQL check joined both public metric snapshot views by platform,
+account, owner scope and video ID: **442 of 446** known posts had a public snapshot
+within 48 hours. Coverage was Simon **11/11**, robotic surgeon **53/53**, and Lee
+**378/382**. Four known Lee IDs still had no snapshot. The recurring full-inventory
+metrics sweep is enabled; these four gaps keep the inventory-wide freshness gate open.
+This aggregate does not by itself verify resolution of each gap in Lee's initial cohort.
+
+The inventory preserves the original 175 stored posts and the recoverable historical
+Lee seed. Its 446 known IDs are the release denominator; this does not establish that
+all historical public posts have been discovered or that their enrichment is complete.
+
+The canary used `get_peer_content_batch_tool` and `get_peer_top_comments_tool` on the
+following exact videos. Each content packet returned its persisted caption, timed
+transcript, opening OCR, fresh public metrics and derived components. Comments passed
+full-sample privacy review before ranking; counts below are returned / fetched.
+
+| Account | Canary video ID | Individual comments |
+| --- | --- | ---: |
+| `endobowelsurgeon` | `7714027087039909142` | 1 / 2 |
+| `drleewarren` | `7713926429225897247` | 15 / 20 |
+| `robotic.endosurgeon` | `7595185714363485462` | 15 / 45 |
+
+Authenticated live acceptance passed for all three accounts again at **23:27:38 UTC**
+after the first full drain. Simon's newly enriched existing catalogue video
+`7711429459957632278` returned the evidence packet and a successfully reviewed comment
+sample of 0 returned / 1 fetched. This confirms backfill readback while the separate
+new-to-catalogue production gate remains open.
+
+Earlier canary failures were retained as failures. The deployed decoder uses
+faster-whisper 1.2.1 with PyAV 18.1.1; the incompatible PyAV 19 decoder call was repaired.
+The worker now uses a Railway reference to the MCP server's credential. No credential
+value or rejected comment text is included in this record.
+
+Enabled content writers use the application/package versions above: the scoped queue
+collector and its atomic completion RPC, plus the compatible legacy marketing sync.
+Public metric capture remains in the existing snapshot path. Individual comments are
+read on demand by MCP and are not stored as a raw archive. The full drain now runs
+separately from these metric and comment paths.
+
+DocMap's original 205-row caption/transcript/metadata digest was
+`9a392657b60a3ed1220b63aed6f82188` and remained unchanged through the surgeon canary.
+A separate targeted repair then restored timed segments on **58 of 58** existing DocMap
+transcripts. After excluding only `transcript_segments` and `transcript_timing_restore`
+from the repaired metadata, the same digest still matches the original baseline.
+This establishes preservation of the non-timing content; the restored timings' alignment
+against the original media has **not** been reverified:
+`media_alignment_revalidated=false` is recorded on all 58 repairs. Of those, 38 segment
+arrays exceed the legacy stored duration and one post has no stored duration. These
+legacy inconsistencies require source comparison; they are not certified alignment.
+Fresh surgeon canary timings passed the new timing validation. Artifact-source
+provenance and manual alignment review remain open. Surgeon collectors use isolated temporary paths;
+this repair does not certify the remaining DocMap backlog.
+
+Still required before completion:
+
+- Finish and independently count every durable content layer across the 446 known IDs;
+  explain inaccessible posts and unresolved failures separately.
+- Verify inventory-wide public metric freshness, including older videos and Lee's gaps.
+- Observe one genuinely new-to-catalogue video per account completing the automatic path.
+- Observe two normal discovery cycles and 48 hours of production queue operation.
+- Manually compare three varied source clips per surgeon, and verify restored DocMap
+  timing alignment/provenance separately.
+
 ## Deployment order
 
 1. Apply the additive migration and verify backend-only grants and RLS.

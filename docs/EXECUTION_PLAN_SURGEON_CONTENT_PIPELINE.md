@@ -1,6 +1,6 @@
 # Surgeon TikTok Content Pipeline Implementation Plan
 
-**Status:** Implemented in code. Production rollout and live acceptance are in progress.
+**Status:** All three authenticated live MCP canaries passed. Full backfill is enabled; catalogue-wide completion and production observation remain open.
 **Date:** 1 December 2026.
 **Accounts:** Simon `@endobowelsurgeon`, Lee Warren `@drleewarren`, and `@robotic.endosurgeon`.
 
@@ -23,7 +23,61 @@ All four accounts have zero stored structured transcript segments and zero openi
 
 The initial surgeon backlog is **175 stored posts**, not a verified full historical catalogue. The [peer ingest postmortem](PEER_INGEST_POSTMORTEM.md) records 262 Lee posts in an earlier ingest. Reconcile historical IDs and current public listings before claiming full catalogue coverage. A smaller latest listing must never delete previously known posts.
 
-The deployed worker enriches only DocMap and pins `marketing-pipeline` to `98ae735`, whose sync omits account scope, timed segments and OCR evidence. The current MCP peer content reader supports these fields when populated; the comments tool supplies summaries only. `/health` succeeds, but authenticated live tool readback is still outstanding.
+At this baseline, the deployed worker enriched only DocMap and pinned `marketing-pipeline` to `98ae735`, whose sync omitted account scope, timed segments and OCR evidence. The baseline MCP peer reader could return those fields when populated, but its comments tool supplied summaries only. The release evidence below supersedes this baseline; it does not change the initial coverage counts.
+
+## Production progress — 1 December 2026
+
+The three surgeon canaries passed authenticated production MCP acceptance at
+**23:18:32 UTC**. The content packets included actual captions, ordered timed speech,
+opening OCR, fresh public metrics and derived components. The individual-comments tool
+returned 1 of 2 fetched comments for Simon, 15 of 20 for Lee, and 15 of 45 for the robotic
+surgeon, after reviewing each entire sample. Exact IDs and deployment evidence are in
+[the release record](surgeon-content-rollout.md#production-release-record--1-december-2026).
+
+Inventory reconciliation now accounts for **446 known posts: Simon 11, Lee 382 and the
+robotic surgeon 53**. All three inventory runs reported complete current public
+listings; historical discovery completeness and full enrichment remain separate checks.
+The original 175 rows were preserved rather than replaced by smaller listings.
+
+Full rollout, with 24 jobs per run, was accepted at **23:22:59 UTC**. Worker deployment
+`d8ae7d24-a199-4ecd-8d9f-8eff9f757ca4` reached terminal `SUCCESS` at **23:24:03 UTC**.
+Runtime preflight at **23:24:25 UTC** confirmed `rollout=full`, application/MCP source
+`d97ae690e7de5e4cc1d91cbedd64519281d3d08b`, and installed package
+`81a05b2b0b9900be621d98c97e912f7b0e9eb7fc`. Enabling the backlog does not establish
+its completion. A queue snapshot at
+approximately **23:26 UTC** showed 26 completed layer jobs (Lee 9, Simon 9, robotic
+surgeon 8) and one processing, with all other jobs pending and no retry/failed jobs.
+This exceeds the 12 canary layer jobs and confirms actual backfill progress across all
+three accounts, while leaving catalogue-wide completion open.
+
+The first full startup batch finished at **23:27:15 UTC** with **24 attempted layer
+jobs, 23 completed and one failed attempt**. Component extraction for Lee video
+`7692816388234202398` returned `invalid_components_response` on attempt 1, with retry
+scheduled for **23:32:10 UTC**. Its successful raw layers remain preserved. This failure
+is unresolved until a successful retry.
+
+Authenticated live acceptance passed for all three accounts again at **23:27:38 UTC**.
+It read Simon's newly enriched existing catalogue video `7711429459957632278`, including
+a successfully reviewed sample with 0 returned / 1 fetched comment. This is backfill
+readback; the new-to-catalogue gate remains open. Final local validation passed 230 worker
+tests with all Postgres integration enabled and no skips, 139 MCP tests, 157 pipeline
+tests, and three SQL checks.
+
+Independent SQL joined both public metric snapshot views on full identity and found
+**442/446** known posts with snapshots captured within 48 hours: Simon **11/11**, robotic
+surgeon **53/53**, and Lee **378/382**. Four known Lee IDs still lack a snapshot. The
+recurring full-inventory metrics sweep is enabled, but the full freshness gate remains
+open. This aggregate does not establish that every gap in Lee's original cohort is resolved.
+
+The original DocMap 205-row caption/transcript/metadata digest,
+`9a392657b60a3ed1220b63aed6f82188`, remained unchanged through surgeon-only canary
+processing. A separate scoped repair restored timings on 58 existing transcripts.
+Excluding the two intentional timing metadata keys reproduces the original digest.
+All 58 repairs explicitly record `media_alignment_revalidated=false`. Thirty-eight
+segment arrays exceed the legacy stored duration, and one post has no stored duration.
+These artifact-derived timings have not been realigned against source media; provenance
+and manual alignment review remain open, as does the rest of DocMap's backlog. This
+legacy limitation is separate from the freshly validated surgeon canary timings.
 
 ## Required evidence contract
 
@@ -71,7 +125,7 @@ Reuse the media, speech, OCR and component collectors with an explicit account c
 
 Bypass the old peer sample-plan gate for these three allowlisted accounts. Process every accessible inventoried video. Verify downloaded streams against the source: if the source genuinely has no audio track, record speech as `not_present` after successful verification; if audio is expected but missing from the downloaded rendition, record `processing_failed`. Retain valid short speech and non-DocMap topics. Run OCR before publishing the final evidence update. Component extraction follows persisted raw evidence and must not prevent the raw packet from being readable if extraction fails.
 
-Keep enrichment separate from the existing metric capture job. Proposed starting limits are one active enrichment worker, six posts per run, at most two per account, a 15-minute run budget, and a drain every 30 minutes. Use bounded stage timeouts and request budgets; defer remaining work without marking it successful. Tune these limits from the first measured batch.
+Keep enrichment separate from the existing metric capture job. Production now uses one active enrichment worker, up to 24 layer jobs per run, a 15-minute run budget, and a drain every 30 minutes. The initial six-job canary limit was raised only after all three live gates passed. A layer job is not a completed post; report both counts separately. Use bounded stage timeouts and request budgets, and defer remaining work without marking it successful.
 
 **Acceptance:** The same collector path handles backfill and new discovery; no sample membership is required; captioned speech, short speech, silent, genuinely audio-free, text-free, animated opening-caption and short-duration fixtures yield correct states; a downloaded rendition missing expected audio and partial OCR produce failures; valid peer speech is not filtered by DocMap subject keywords. Attempted work cannot be reported as completed work.
 
@@ -140,15 +194,16 @@ The release record must contain application/package/MCP commits, evidence versio
 
 ## Completion checklist
 
-- [ ] Runtime package pin and installed implementation agree; scoped timing/OCR sync is proven.
-- [ ] All three accounts have reconciled inventories and durable automatic enrichment.
+- [x] Runtime package pin and installed implementation agree; scoped timing/OCR evidence is proven on all three live canaries.
+- [x] All three accounts have reconciled known inventories and durable automatic enrichment enabled; inventory is 446 posts. Full backlog completion is a separate gate below.
 - [ ] Every accessible inventoried video has a verified durable evidence outcome; remaining unavailable videos have verified reasons, and no unresolved failures are hidden.
-- [ ] Individual comments return through live MCP for each account where available, using the full-sample review and top-15 contract.
+- [x] Individual comments return through live MCP for each account, using the full-sample review and top-15 contract; all three passed at 23:18:32 UTC.
 - [ ] Public metric freshness covers the inventory, including Lee's original gaps and videos beyond the discovery window.
-- [ ] Authenticated live MCP returns actual caption, timed speech, opening text, metrics and components for each surgeon.
+- [x] Authenticated live MCP returns actual caption, timed speech, opening text, metrics and components for each surgeon on the selected canaries.
 - [ ] Newly discovered videos from each account reach the same evidence contract automatically within the operating targets.
 - [ ] Restart, replay, concurrent updates and surgeon-only runs preserve evidence and DocMap isolation.
-- [ ] Independent coverage reports and the production observation period pass.
+- [ ] Independent inventory-wide coverage reports, two normal discovery cycles and the 48-hour production observation period pass.
+- [ ] Three varied clips per surgeon pass manual source comparison; the separate DocMap timing repair has verified artifact provenance and source alignment.
 
 A healthy endpoint, fixture tests, an ingestion success log, or three manually enriched clips alone cannot close this work. If rollback is needed, pause the new drain, preserve queue/evidence state and keep metric capture running. Do not roll the worker back to the old unscoped writer while surgeon data remains active.
 

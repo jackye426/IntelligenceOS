@@ -7,11 +7,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import logging
 import os
 
 import httpx
 
 from surgeon_pipeline import ACCOUNTS, _record_run, catalogue_rows
+
+DOCMAP_TIMING_VIDEO_ID = "7629626326927805718"
+_TIMING_PROVENANCE_FIELDS = (
+    "source", "source_sha256", "source_commit", "model", "transcript_md5",
+    "source_duration_sec", "final_segment_end", "duration_consistent", "validation",
+    "media_alignment_revalidated",
+)
 
 
 def _payload(response):
@@ -60,6 +68,58 @@ class CommentsEvidenceError(RuntimeError):
         super().__init__("individual comment evidence unavailable")
 
 
+def _verify_docmap_timing_restore(client, connection, tool_names):
+    """Independent historical-timing readback; never changes the peer gate."""
+    result = None
+    try:
+        rows = (client.table("content_posts")
+            .select("platform,account_handle,owner_scope,platform_post_id,post_url,metadata")
+            .eq("platform", "tiktok").eq("account_handle", "docmap").eq("owner_scope", "docmap")
+            .eq("platform_post_id", DOCMAP_TIMING_VIDEO_ID).limit(2).execute().data or [])
+        if not rows:
+            return None
+        row = rows[0]
+        metadata = row.get("metadata") or {}
+        segments = metadata.get("transcript_segments")
+        provenance = metadata.get("transcript_timing_restore")
+        # The owned backlog is separate. No restored evidence means no live
+        # request or audit, rather than an extra condition on peer acceptance.
+        if not isinstance(segments, list) or not segments or not isinstance(provenance, dict):
+            return None
+        result = {"video_id": DOCMAP_TIMING_VIDEO_ID}
+        canonical = f"https://www.tiktok.com/@docmap/video/{DOCMAP_TIMING_VIDEO_ID}"
+        if (len(rows) != 1 or row.get("platform") != "tiktok" or row.get("account_handle") != "docmap"
+                or row.get("owner_scope") != "docmap" or row.get("platform_post_id") != DOCMAP_TIMING_VIDEO_ID
+                or row.get("post_url") != canonical):
+            raise RuntimeError("owned timing identity mismatch")
+        expected = {key: provenance[key] for key in _TIMING_PROVENANCE_FIELDS if key in provenance}
+        if expected.get("media_alignment_revalidated") is not False:
+            raise RuntimeError("historical timing provenance required")
+        if "get_tiktok_video_tool" not in tool_names:
+            raise RuntimeError("owned video MCP tool unavailable")
+        packet = _call(connection, "get_tiktok_video_tool", {"video_id": DOCMAP_TIMING_VIDEO_ID})
+        if (packet.get("found") is not True or packet.get("video_id") != DOCMAP_TIMING_VIDEO_ID
+                or packet.get("post_url") != canonical or packet.get("transcript_segments") != segments
+                or packet.get("transcript_timing_restore") != expected
+                or (packet.get("transcript_timing_restore") or {}).get("media_alignment_revalidated") is not False):
+            raise RuntimeError("owned timing MCP readback mismatch")
+        result.update(status="passed", segment_count=len(segments), media_alignment_revalidated=False)
+    except Exception as exc:
+        if result is None:
+            logging.getLogger(__name__).warning("Owned timing evidence lookup unavailable: %s", type(exc).__name__)
+            return None
+        result = {"video_id": DOCMAP_TIMING_VIDEO_ID, "status": "failed", **_error_fields(exc)}
+    try:
+        _record_run(client, "docmap_timing_restore_acceptance", result,
+                    status="success" if result["status"] == "passed" else "failed",
+                    seen=1, updated=int(result["status"] == "passed"))
+    except Exception as exc:
+        # The separate audit can fail without resetting three completed peer
+        # checks. Log only a type, never DB/provider text or clip evidence.
+        logging.getLogger(__name__).warning("Owned timing acceptance audit unavailable: %s", type(exc).__name__)
+    return result
+
+
 def verify_live_acceptance(client, *, connection=None):
     token = os.getenv("MCP_AUTH_TOKEN", "").strip()
     if connection is None and not token:
@@ -79,6 +139,7 @@ def verify_live_acceptance(client, *, connection=None):
         listing = _payload(connection.post("/mcp", json={"jsonrpc": "2.0", "id": "tools",
                                                       "method": "tools/list", "params": {}}))
         names = {t["name"] for t in listing.get("tools") or []}
+        _verify_docmap_timing_restore(client, connection, names)
         if not {"get_peer_content_batch_tool", "get_peer_top_comments_tool"} <= names:
             raise RuntimeError("required MCP tools missing")
         for account in ACCOUNTS:

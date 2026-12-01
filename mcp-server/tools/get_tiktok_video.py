@@ -5,7 +5,30 @@ from __future__ import annotations
 from typing import Any
 
 from common.audit import log_tool_call
+from tools.peer_library import _enrichment_evidence, _ocr_packet
 from tools.tiktok_shared import fetch_tiktok_post, fetch_tiktok_posts, post_summary
+
+
+def _timing_restore_provenance(meta: dict[str, Any]) -> dict[str, Any] | None:
+    stored = meta.get("transcript_timing_restore")
+    if not isinstance(stored, dict):
+        return None
+    fields = (
+        "source", "source_sha256", "source_commit", "model", "transcript_md5",
+        "source_duration_sec", "final_segment_end", "duration_consistent", "validation",
+        "media_alignment_revalidated",
+    )
+    # This is historical export provenance, not fresh media alignment. Only
+    # bounded scalar fields cross the reader; do not expose arbitrary metadata.
+    result = {}
+    for key in fields:
+        if key not in stored:
+            continue
+        value = stored[key]
+        if (value is None or type(value) in (bool, int, float)
+                or (isinstance(value, str) and len(value) <= 4096)):
+            result[key] = value
+    return result
 
 
 def get_tiktok_video(video_id: str) -> dict[str, Any]:
@@ -51,6 +74,20 @@ def get_tiktok_video(video_id: str) -> dict[str, Any]:
             )
 
         components = meta.get("components") if isinstance(meta.get("components"), dict) else None
+        # These format stored evidence only; hooks/component labels cannot
+        # manufacture transcript timings or observed on-screen text.
+        enrichment = _enrichment_evidence(row)
+        if enrichment["stored_version"] is None:
+            for layer in enrichment["layers"].values():
+                if layer["status"] == "pending":
+                    layer["status"] = "unknown"
+        ocr = _ocr_packet(meta)
+        stored_ocr = meta.get("ocr_evidence") or {}
+        if ocr["ocr_scope"] == "opening_frames":
+            # Old cache rows did not record sampling completion. Keep that
+            # unknown rather than claim all requested frames were processed.
+            ocr["ocr_sampling_complete"] = stored_ocr.get("sampling_complete")
+        photo = ocr["ocr_scope"] == "photo_slides" and ocr["ocr_sampling_complete"]
         result = {
             "found": True,
             "video_id": video_id,
@@ -63,11 +100,16 @@ def get_tiktok_video(video_id: str) -> dict[str, Any]:
                 else "posted_at missing — do not invent or decode a date from video_id."
             ),
             "topic": row.get("topic"),
-            "format": row.get("format"),
+            "format": "photo_slideshow" if photo else row.get("format"),
             "hook": row.get("hook"),
             "hook_detail": hook_detail,
             "caption": row.get("caption"),
             "transcript": row.get("transcript"),
+            "transcript_segments": meta.get("transcript_segments") or [],
+            "transcript_status": meta.get("transcript_status") or enrichment["layers"]["transcript"]["status"],
+            "transcript_timing_restore": _timing_restore_provenance(meta),
+            **ocr,
+            "enrichment": enrichment,
             "metrics": row.get("metrics") or {},
             "metrics_provenance": row.get("metrics_provenance"),
             "comment_analysis": comment_analysis,
