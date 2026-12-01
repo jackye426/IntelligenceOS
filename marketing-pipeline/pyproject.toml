@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-media = ["yt-dlp", "faster-whisper"]
+media = ["yt-dlp", "faster-whisper==1.2.1", "av==18.1.1"]
 ocr = ["opencv-python-headless", "pytesseract"]
 instagram = ["instaloader"]
 studio = ["playwright>=1.40"]
