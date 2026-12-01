@@ -35,8 +35,9 @@ VERSION = 1
 class EnrichmentError(RuntimeError):
     """A stable reason code, never a provider response or command output."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, diagnostics: dict | None = None):
         self.reason = reason
+        self.diagnostics = diagnostics or {}
         super().__init__(reason)
 
 
@@ -325,8 +326,25 @@ def _asr_error(stage: str, error: Exception) -> EnrichmentError:
     else:
         category = "runtime"
     suffix = f"_http{status}" if status is not None else ""
+    diagnostics = {}
+    keyword = re.search(r"unexpected keyword argument ['\"]([A-Za-z_][A-Za-z0-9_]{0,39})['\"]", message)
+    known_keywords = {"metadata_errors", "language", "beam_size", "condition_on_previous_text",
+                      "vad_filter", "cpu_threads", "compute_type", "device"}
+    if keyword and keyword[1] in known_keywords:
+        diagnostics["unexpected_keyword"] = keyword[1]
+        suffix = f"_kw_{keyword[1]}"
+    locations = []
+    trace = error.__traceback__
+    while trace is not None:
+        filename = Path(trace.tb_frame.f_code.co_filename).name
+        if filename in {"audio.py", "transcribe.py", "transcribe_video.py", "peer_enrichment_collect.py", "core.py"}:
+            function = re.sub(r"[^A-Za-z0-9_]", "", trace.tb_frame.f_code.co_name)[:40]
+            locations.append({"file": filename, "function": function, "line": trace.tb_lineno})
+        trace = trace.tb_next
+    if locations:
+        diagnostics["locations"] = locations[-3:]
     prefix = f"asr_{stage}_{category}_"
-    return EnrichmentError(prefix + name[:60 - len(prefix) - len(suffix)] + suffix)
+    return EnrichmentError(prefix + name[:60 - len(prefix) - len(suffix)] + suffix, diagnostics=diagnostics)
 
 
 _OUTRO = re.compile(r"today'?s video|see you (guys )?in the next|peace out|thanks for watching", re.I)
@@ -560,7 +578,10 @@ def main() -> int:
         return 0
     except Exception as exc:
         reason = exc.reason if isinstance(exc, EnrichmentError) else "invalid_input"
-        print(json.dumps({"error": {"type": "EnrichmentError", "reason": reason}}))
+        error = {"type": "EnrichmentError", "reason": reason}
+        if isinstance(exc, EnrichmentError) and exc.diagnostics:
+            error["diagnostics"] = exc.diagnostics
+        print(json.dumps({"error": error}))
         return 1
 
 

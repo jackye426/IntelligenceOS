@@ -27,6 +27,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pytest 'psycopg[binary]' -e ./marketing-pipeline -r ./mcp-server/requirements.txt pandas apscheduler yt-dlp
+      - name: Install the production speech decoder dependencies
+        if: matrix.directory == 'data-worker'
+        run: python -m pip install -e './marketing-pipeline[media]'
       - run: python -m pytest tests -q
         working-directory: ${{ matrix.directory }}
         env:

@@ -228,6 +228,15 @@ def test_inference_errors_are_distinct_from_model_loading(monkeypatch, tmp_path)
     assert transcribe_video.is_garbage_transcript is previous_filter
 
 
+def test_known_api_keyword_has_safe_diagnostics_and_reason():
+    error = TypeError("open() got an unexpected keyword argument 'metadata_errors' SECRET")
+    failure = collector._asr_error("inference", error)
+    assert failure.reason == "asr_inference_runtime_typeerror_kw_metadata_errors"
+    assert failure.diagnostics == {"unexpected_keyword": "metadata_errors"}
+    assert len(failure.reason) <= 60
+    assert "SECRET" not in json.dumps(failure.diagnostics)
+
+
 def _fake_whisper(text):
     def transcribe(*_args, **_kwargs):
         segments = [SimpleNamespace(start=0, end=3, text=text)] if text else []
