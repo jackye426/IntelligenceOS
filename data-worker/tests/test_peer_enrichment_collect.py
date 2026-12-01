@@ -2,10 +2,18 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
+import urllib.error
 
 import pytest
 
 import peer_enrichment_collect as collector
+
+
+@pytest.fixture(autouse=True)
+def no_asr_model_download(monkeypatch):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: object())
 
 
 @pytest.fixture
@@ -100,6 +108,23 @@ def test_missing_audio_is_not_reported_as_silence(monkeypatch, tmp_path, adverti
         collector._media(tmp_path, {}, "https://www.tiktok.com/")
 
 
+def test_verified_audio_only_media_can_be_transcribed_but_is_not_a_video(monkeypatch, tmp_path):
+    def run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return json.dumps({"streams": [{"codec_type": "audio"}], "format": {"duration": "60"}}).encode()
+        (tmp_path / "media.m4a").write_bytes(b"audio")
+        return b""
+
+    monkeypatch.setattr(collector, "_run", run)
+    metadata = {"formats": [{"vcodec": "none", "acodec": "aac"}]}
+    media, details = collector._media(tmp_path, metadata, "https://www.tiktok.com/", require_video=False)
+    assert media.suffix == ".m4a"
+    assert details["duration_sec"] == 60
+    assert details["audio_present"] is True
+    with pytest.raises(collector.EnrichmentError, match="unsupported_visual_media"):
+        collector._media(tmp_path, metadata, "https://www.tiktok.com/")
+
+
 def test_verified_no_audio_skips_whisper(monkeypatch, tmp_path):
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: pytest.fail("decoder not needed"))
     result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
@@ -152,6 +177,97 @@ def test_completed_speech_processing_can_find_no_speech(monkeypatch, tmp_path):
         {"duration_sec": 3, "audio_present": True}, "12345")
     assert result["status"] == "not_present"
     assert result["provenance"]["reason"] == "no_usable_speech"
+
+
+@pytest.mark.parametrize("exception,code", [
+    (PermissionError("/private/cache/path SECRET"), "asr_model_init_cache_permission_permissionerror"),
+    (ModuleNotFoundError("missing SECRET dependency"), "asr_model_init_dependency_modulenotfounderror"),
+    (MemoryError("SECRET out of memory"), "asr_model_init_out_of_memory_memoryerror"),
+    (RuntimeError("certificate verify failed for SECRET URL"), "asr_model_init_tls_runtimeerror"),
+])
+def test_model_initialization_errors_have_safe_stage_classification(monkeypatch, tmp_path, exception, code):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+
+    def fail(_):
+        raise exception
+
+    monkeypatch.setattr(transcribe_video, "_get_model", fail)
+    with pytest.raises(collector.EnrichmentError) as captured:
+        collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+            {"duration_sec": 3, "audio_present": True}, "12345")
+    assert captured.value.reason == code
+    assert "SECRET" not in str(captured.value)
+
+
+def test_model_download_http_error_reports_numeric_status_without_url(monkeypatch, tmp_path):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    import httpx
+    secret_url = "https://provider.invalid/model?token=SECRET"
+    error = httpx.HTTPStatusError("Download failed from " + secret_url,
+        request=httpx.Request("GET", secret_url), response=httpx.Response(403))
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: (_ for _ in ()).throw(error))
+    with pytest.raises(collector.EnrichmentError) as captured:
+        collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+            {"duration_sec": 3, "audio_present": True}, "12345")
+    assert captured.value.reason == "asr_model_init_http_httpstatuserror_http403"
+    assert "SECRET" not in captured.value.reason
+
+
+def test_inference_errors_are_distinct_from_model_loading(monkeypatch, tmp_path):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    previous_filter = transcribe_video.is_garbage_transcript
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
+                        (_ for _ in ()).throw(RuntimeError("SECRET inference failed")))
+    with pytest.raises(collector.EnrichmentError) as captured:
+        collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+            {"duration_sec": 3, "audio_present": True}, "12345")
+    assert captured.value.reason == "asr_inference_runtime_runtimeerror"
+    assert transcribe_video.is_garbage_transcript is previous_filter
+
+
+def _fake_whisper(text):
+    def transcribe(*_args, **_kwargs):
+        segments = [SimpleNamespace(start=0, end=3, text=text)] if text else []
+        return iter(segments), SimpleNamespace(duration=4, language="en")
+    return SimpleNamespace(transcribe=transcribe)
+
+
+def test_meaningful_full_speech_with_closing_outro_is_preserved(monkeypatch, tmp_path):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    speech = "Bowel endometriosis can affect the bowel wall. Thanks for watching."
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(speech))
+    with collector._peer_context("endobowelsurgeon", tmp_path / "isolated"):
+        result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+            {"duration_sec": 4, "audio_present": True}, "12345")
+    assert result["status"] == "present"
+    assert result["fields"]["transcript"] == speech
+    assert result["metadata"]["transcript_segments"][0]["text"] == speech
+
+
+@pytest.mark.parametrize("speech", ["Music music music", "Thanks for watching.", "Uh, yeah, um."])
+def test_rejected_nonempty_asr_is_processing_failure_not_silence(monkeypatch, tmp_path, speech):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(speech))
+    with collector._peer_context("endobowelsurgeon", tmp_path / "isolated"):
+        with pytest.raises(collector.EnrichmentError, match="speech_quality_rejected"):
+            collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+                {"duration_sec": 4, "audio_present": True}, "12345")
+
+
+def test_truly_empty_asr_is_a_valid_negative(monkeypatch, tmp_path):
+    from marketing_pipeline.tiktok.stages import transcribe_video
+    monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(""))
+    with collector._peer_context("endobowelsurgeon", tmp_path / "isolated"):
+        result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
+            {"duration_sec": 4, "audio_present": True}, "12345")
+    assert result["status"] == "not_present"
+    assert result["fields"]["transcript"] == ""
 
 
 @pytest.mark.parametrize("text", [b"Visible banner", b""])
@@ -208,7 +324,7 @@ def test_actual_collector_packets_pass_queue_validation(monkeypatch, post, layer
 
     monkeypatch.setattr(collector, "_metadata", lambda *_: {"description": "Stop."})
 
-    def media(path, payload, url):
+    def media(path, payload, url, **kwargs):
         target = path / "media.mp4"
         target.write_bytes(b"media")
         return target, {"duration_sec": 3, "audio_present": True, "media_sha256": "0" * 64}
@@ -273,3 +389,156 @@ def test_cli_invalid_scope_returns_safe_json():
     assert result.returncode == 1
     assert json.loads(result.stdout) == {"error": {"type": "EnrichmentError", "reason": "invalid_scope"}}
     assert "Traceback" not in result.stderr
+
+
+def photo_html(post, *, count=2, **overrides):
+    item = {"id": post["platform_post_id"], "author": {"uniqueId": post["account_handle"]},
+        "imagePost": {"images": [{"imageWidth": 1080, "imageHeight": 1920,
+            "imageURL": {"urlList": [f"https://p16-sign.tiktokcdn-us.com/slide-{i}.jpeg"]}}
+            for i in range(count)]}, **overrides}
+    detail = {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"statusCode": 0,
+              "itemInfo": {"itemStruct": item}}}}
+    return ('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + json.dumps(detail) + '</script>').encode()
+
+
+def test_photo_structured_source_validates_identity_and_all_slides(monkeypatch, post):
+    monkeypatch.setattr(collector, "_public_bytes", lambda *_a, **_kw: photo_html(post, count=6))
+    images = collector._photo_source(post["account_handle"], post["platform_post_id"], post["post_url"])
+    assert len(images) == 6
+    assert [row["url"].rsplit('/', 1)[1] for row in images] == [f"slide-{i}.jpeg" for i in range(6)]
+
+
+def test_photo_page_redirect_is_limited_to_same_handle_and_id(monkeypatch, post):
+    def public_bytes(url, *, allowed, **kwargs):
+        assert allowed(url)
+        assert allowed(f"https://www.tiktok.com/@{post['account_handle']}/photo/{post['platform_post_id']}")
+        assert not allowed(f"https://www.tiktok.com/@docmap/photo/{post['platform_post_id']}")
+        assert not allowed("https://www.tiktok.com/@robotic.endosurgeon/photo/9999999")
+        return photo_html(post)
+
+    monkeypatch.setattr(collector, "_public_bytes", public_bytes)
+    collector._photo_source(post["account_handle"], post["platform_post_id"], post["post_url"])
+
+
+@pytest.mark.parametrize("override", [{"id": "999999"}, {"author": {"uniqueId": "docmap"}},
+                                       {"privateItem": True}])
+def test_photo_source_rejects_wrong_identity_or_private_content(monkeypatch, post, override):
+    monkeypatch.setattr(collector, "_public_bytes", lambda *_a, **_kw: photo_html(post, **override))
+    with pytest.raises(collector.EnrichmentError, match="photo_source_identity_mismatch"):
+        collector._photo_source(post["account_handle"], post["platform_post_id"], post["post_url"])
+
+
+@pytest.mark.parametrize("image_post", [{"images": []}, {"images": [{}]},
+    {"images": [{"imageWidth": 1080, "imageHeight": 1920,
+                 "imageURL": {"urlList": ["http://127.0.0.1/secret"]}}]}])
+def test_missing_or_untrusted_photo_source_is_not_empty_ocr(monkeypatch, post, image_post):
+    monkeypatch.setattr(collector, "_public_bytes", lambda *_a, **_kw: photo_html(post, imagePost=image_post))
+    with pytest.raises(collector.EnrichmentError):
+        collector._photo_source(post["account_handle"], post["platform_post_id"], post["post_url"])
+
+
+def test_photo_source_has_bounded_slide_count(monkeypatch, post):
+    monkeypatch.setattr(collector, "_public_bytes", lambda *_a, **_kw: photo_html(post, count=36))
+    with pytest.raises(collector.EnrichmentError, match="photo_slide_limit_exceeded"):
+        collector._photo_source(post["account_handle"], post["platform_post_id"], post["post_url"])
+
+
+def test_cdn_redirect_outside_allowlist_is_rejected_before_request(monkeypatch):
+    opened = []
+
+    def open_(request, **kwargs):
+        opened.append(request.full_url)
+        raise urllib.error.HTTPError(request.full_url, 302, "Redirect",
+                                     {"Location": "http://127.0.0.1/private"}, None)
+
+    monkeypatch.setattr(collector.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_))
+    with pytest.raises(collector.EnrichmentError, match="public_source_url_rejected"):
+        collector._public_bytes("https://p16-sign.tiktokcdn-us.com/source.jpeg", max_bytes=100,
+                                allowed=collector._image_url)
+    assert len(opened) == 1
+
+
+def test_source_download_checks_byte_limit(monkeypatch):
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def read(self, limit):
+            assert limit == 101
+            return b"x" * limit
+
+    monkeypatch.setattr(collector.urllib.request, "build_opener", lambda *_:
+                        SimpleNamespace(open=lambda *_a, **_kw: Response()))
+    with pytest.raises(collector.EnrichmentError, match="public_source_too_large"):
+        collector._public_bytes("https://p16-sign.tiktokcdn-us.com/source.jpeg", max_bytes=100,
+                                allowed=collector._image_url)
+
+
+@pytest.mark.parametrize("text", [b"A source slide", b""])
+def test_photo_collector_returns_ordered_slides_without_invented_timestamps(monkeypatch, post, text):
+    from enrichment_queue import validate_result
+    monkeypatch.setattr(collector, "_metadata", lambda *_: {"description": "Photo post",
+        "formats": [{"vcodec": "none", "acodec": "aac"}]})
+
+    def public_bytes(url, **kwargs):
+        if url == post["post_url"]:
+            return photo_html(post)
+        assert kwargs["max_bytes"] == collector.MAX_IMAGE_BYTES
+        assert collector._image_url(url)
+        return b"source image"
+
+    def run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return json.dumps({"streams": [{"codec_type": "video", "width": 1080, "height": 1920}]}).encode()
+        if command[0] == "ffmpeg":
+            Path(command[-1]).write_bytes(b"frame")
+            return b""
+        return text
+
+    monkeypatch.setattr(collector, "_public_bytes", public_bytes)
+    monkeypatch.setattr(collector, "_run", run)
+    result = collector.collect_layer(post, "ocr")
+    evidence = result["metadata"]["ocr_evidence"]
+    assert evidence["scope"] == "photo_slides"
+    assert evidence["coordinate"] == "slide_index"
+    assert evidence["frames"] == [0, 1]
+    assert evidence["slide_count"] == 2
+    assert all("second" not in row for row in evidence["results"])
+    assert [row["slide_index"] for row in evidence["results"]] == [0, 1]
+    assert result["status"] == ("present" if text else "not_present")
+    assert "duration_sec" not in result["provenance"]
+    assert validate_result("ocr", result) == result
+
+
+def test_partial_photo_collection_is_processing_failure(monkeypatch, post, tmp_path):
+    monkeypatch.setattr(collector, "_photo_source", lambda *_: [{"url": "one"}, {"url": "two"}])
+    monkeypatch.setattr(collector, "_public_bytes", lambda url, **kwargs:
+                        b"image" if url == "one" else (_ for _ in ()).throw(collector.EnrichmentError("public_source_unavailable")))
+
+    def run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return json.dumps({"streams": [{"codec_type": "video", "width": 1080, "height": 1920}]}).encode()
+        if command[0] == "ffmpeg":
+            Path(command[-1]).write_bytes(b"frame")
+        return b"text"
+
+    monkeypatch.setattr(collector, "_run", run)
+    with pytest.raises(collector.EnrichmentError, match="public_source_unavailable"):
+        collector._photo_ocr(tmp_path, post["account_handle"], post["platform_post_id"], post["post_url"])
+
+
+def test_photo_component_prompt_does_not_use_audio_duration_as_video_timing(monkeypatch, post):
+    post["caption"] = "Slides about surgery"
+    post["metadata"] = {"enrichment": {"layers": {"transcript": {"duration_sec": 60}}},
+        "ocr_evidence": {"scope": "photo_slides", "results": [{"slide_index": 0, "text": "Surgery"}]}}
+
+    def complete(system, user, model):
+        assert "format_guess: photo_slideshow" in user
+        assert "Photo-slide OCR (ordered images, no video timestamps)" in user
+        assert "duration_sec: None" in user
+        return json.dumps({"hook": {"text": "Surgery", "type": "other"},
+            "main_claim": {"text": "Surgery"}, "supporting_explanation": {"summary": "Slides"}})
+
+    monkeypatch.setattr(collector, "_component_completion", complete)
+    card = collector.collect_layer(post, "components")["metadata"]["components"]
+    assert card["length_sec"] is None

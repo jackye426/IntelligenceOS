@@ -388,7 +388,8 @@ def main() -> None:
             "rollout": os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off"),
         }, status="success")
     if os.getenv("RUN_SURGEON_ON_START", "").lower() in {"1", "true", "yes"}:
-        for kind in ("inventory", "drain", "verify"):
+        startup = (["inventory"] if os.getenv("SURGEON_INVENTORY_ON_START", "true").lower() in {"1", "true", "yes"} else [])
+        for kind in (*startup, "drain", "verify"):
             _safe(f"surgeon_{kind}_on_start", lambda k=kind: _run_surgeon_job(k))()
 
     if os.getenv("RUN_ON_START", "").lower() in {"1", "true", "yes"}:

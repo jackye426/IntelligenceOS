@@ -1,10 +1,10 @@
 name: Surgeon content pipeline
 on:
   pull_request:
-    paths: ['data-worker/**', 'marketing-pipeline/**', 'mcp-server/**', 'sql/018*', '.github/workflows/surgeon-content.yml']
+    paths: ['data-worker/**', 'marketing-pipeline/**', 'mcp-server/**', 'sql/**', '.github/workflows/surgeon-content.yml']
   push:
     branches: [main, fix/surgeon-content-enrichment]
-    paths: ['data-worker/**', 'marketing-pipeline/**', 'mcp-server/**', 'sql/018*', '.github/workflows/surgeon-content.yml']
+    paths: ['data-worker/**', 'marketing-pipeline/**', 'mcp-server/**', 'sql/**', '.github/workflows/surgeon-content.yml']
 permissions:
   contents: read
 jobs:

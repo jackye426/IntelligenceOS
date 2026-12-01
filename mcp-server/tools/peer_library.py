@@ -54,8 +54,8 @@ NOT_MEASURABLE = {
         "floor as a proxy, never as proof."
     ),
     "pacing_and_edit_rhythm": (
-        "Not in evidence. OCR covers opening frames only, so mid-video captioning "
-        "and edit rhythm cannot be assessed."
+        "Not in evidence. OCR covers opening video frames or observed photo slides; "
+        "mid-video captioning and edit rhythm cannot be assessed."
     ),
 }
 
@@ -85,6 +85,63 @@ def _all_rows(account: str) -> list[dict[str, Any]]:
     return fetch_tiktok_posts(limit=MAX_CORPUS_ROWS, account=account)
 
 
+def _valid_photo_ocr(ocr: dict[str, Any]) -> bool:
+    """Slide indices identify images, never elapsed video time."""
+    count = ocr.get("slide_count")
+    frames, results = ocr.get("frames"), ocr.get("results")
+    if (ocr.get("scope") != "photo_slides" or ocr.get("coordinate") != "slide_index"
+            or ocr.get("sampling_complete") is not True or type(count) is not int or count < 1
+            or not isinstance(frames, list) or not isinstance(results, list)
+            or len(frames) != count or len(results) != count):
+        return False
+    return all(
+        type(frame) is int and frame == index
+        and isinstance(result, dict) and type(result.get("slide_index")) is int
+        and result["slide_index"] == index and isinstance(result.get("text"), str)
+        and not any(key in result for key in ("second", "seconds", "timestamp_sec"))
+        for index, (frame, result) in enumerate(zip(frames, results))
+    )
+
+
+def _ocr_packet(meta: dict[str, Any]) -> dict[str, Any]:
+    ocr = meta.get("ocr_evidence") or {}
+    photo = ocr.get("scope") == "photo_slides"
+    if photo:
+        complete = _valid_photo_ocr(ocr)
+        return {
+            "ocr_scope": "photo_slides",
+            "ocr_coordinate": "slide_index",
+            "ocr_note": (
+                "OCR covers all observed photo slides. Slide indices are not seconds; "
+                "video timing, pacing and editing are not established."
+                if complete else
+                "Photo slide OCR is incomplete or malformed and is not released as evidence. "
+                "Slide indices are not seconds; video timing, pacing and editing are not established."
+            ),
+            "ocr_frames": ocr["frames"] if complete else [],
+            "ocr_results": [{"slide_index": item["slide_index"], "text": item["text"]}
+                            for item in ocr["results"]] if complete else [],
+            "ocr_model": ocr.get("model"),
+            "ocr_slide_count": ocr.get("slide_count") if type(ocr.get("slide_count")) is int else None,
+            "ocr_sampling_complete": complete,
+        }
+    return {
+        "ocr_scope": "opening_frames",
+        "ocr_coordinate": "seconds",
+        "ocr_note": (
+            "On-screen text is sampled at hook timestamps only, so pacing and "
+            "mid-video captioning are not in evidence. The text is often a "
+            "FRAGMENT ('THIS IS WHY', 'KILLS YOUR') because captions animate "
+            "word by word and a frame catches mid-phrase. Treat it as a clue "
+            "to the on-screen style, never as the full on-screen hook; the "
+            "spoken transcript and caption are the complete channels."
+        ),
+        "ocr_frames": ocr.get("frames") or [],
+        "ocr_results": ocr.get("results") or [],
+        "ocr_model": ocr.get("model"),
+    }
+
+
 def _evidence_flags(row: dict[str, Any]) -> dict[str, bool]:
     meta = row.get("metadata") or {}
     segments = meta.get("transcript_segments") or []
@@ -106,14 +163,18 @@ def _evidence_flags(row: dict[str, Any]) -> dict[str, bool]:
         previous_start = start
     ocr = meta.get("ocr_evidence") or {}
     results = ocr.get("results") or []
+    photo = ocr.get("scope") == "photo_slides"
+    has_ocr = isinstance(results, list) and any(
+        isinstance(result, dict) and bool(str(result.get("text") or "").strip())
+        for result in results
+    ) and (not photo or _valid_photo_ocr(ocr))
     return {
         "caption": bool(str(row.get("caption") or "").strip()),
         "transcript": bool(str(row.get("transcript") or "").strip()),
         "timed_transcript": timed and bool(str(row.get("transcript") or "").strip()),
-        "ocr": isinstance(results, list) and any(
-            isinstance(result, dict) and bool(str(result.get("text") or "").strip())
-            for result in results
-        ),
+        "ocr": has_ocr,
+        "opening_ocr": has_ocr and not photo,
+        "photo_ocr": has_ocr and photo,
         "components": isinstance(meta.get("components"), dict) and bool(meta["components"]),
     }
 
@@ -140,6 +201,10 @@ def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
                 "processed_at": None,
                 "source": None,
             }
+    ocr = (row.get("metadata") or {}).get("ocr_evidence") or {}
+    if ocr.get("scope") == "photo_slides" and not _valid_photo_ocr(ocr):
+        output["ocr"] = {**output["ocr"], "status": "processing_failed",
+                         "error_type": "InvalidPhotoSlideEvidence"}
     return {"version": 1, "stored_version": 1 if versioned else None, "layers": output}
 
 
@@ -153,7 +218,9 @@ def _evidence_coverage(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "captions": sum(flag["caption"] for flag in flags),
         "transcripts": sum(flag["transcript"] for flag in flags),
         "timed_transcripts": sum(flag["timed_transcript"] for flag in flags),
-        "opening_ocr": sum(flag["ocr"] for flag in flags),
+        "onscreen_ocr": sum(flag["ocr"] for flag in flags),
+        "opening_ocr": sum(flag["opening_ocr"] for flag in flags),
+        "photo_ocr": sum(flag["photo_ocr"] for flag in flags),
         "components": sum(flag["components"] for flag in flags),
         "enrichment_layers": layer_counts,
     }
@@ -417,7 +484,9 @@ def _manifest_row(
         "has_transcript": bool(row.get("transcript")),
         "has_caption": evidence["caption"],
         "has_timed_transcript": evidence["timed_transcript"],
-        "has_opening_ocr": evidence["ocr"],
+        "has_onscreen_ocr": evidence["ocr"],
+        "has_opening_ocr": evidence["opening_ocr"],
+        "has_photo_ocr": evidence["photo_ocr"],
         "evidence_status": {
             name: layer["status"] for name, layer in _enrichment_evidence(row)["layers"].items()
         },
@@ -523,6 +592,8 @@ def get_peer_corpus_manifest(
                 "caption": sum(1 for i in items if i["has_caption"]),
                 "timed_transcript": sum(1 for i in items if i["has_timed_transcript"]),
                 "opening_ocr": sum(1 for i in items if i["has_opening_ocr"]),
+                "onscreen_ocr": sum(1 for i in items if i["has_onscreen_ocr"]),
+                "photo_ocr": sum(1 for i in items if i["has_photo_ocr"]),
                 "components": sum(1 for i in items if i["has_components"]),
             },
             "posts": items,
@@ -683,18 +754,7 @@ def get_peer_content_batch(
                 "spoken_hook": hook_detail.get("spoken_hook"),
                 "onscreen_hook": hook_detail.get("onscreen_hook"),
                 "caption_hook": hook_detail.get("caption_hook"),
-                "ocr_scope": "opening_frames",
-                "ocr_note": (
-                    "On-screen text is sampled at hook timestamps only, so pacing and "
-                    "mid-video captioning are not in evidence. The text is often a "
-                    "FRAGMENT ('THIS IS WHY', 'KILLS YOUR') because captions animate "
-                    "word by word and a frame catches mid-phrase. Treat it as a clue "
-                    "to the on-screen style, never as the full on-screen hook; the "
-                    "spoken transcript and caption are the complete channels."
-                ),
-                "ocr_frames": (meta.get("ocr_evidence") or {}).get("frames") or [],
-                "ocr_results": (meta.get("ocr_evidence") or {}).get("results") or [],
-                "ocr_model": (meta.get("ocr_evidence") or {}).get("model"),
+                **_ocr_packet(meta),
                 "metrics": row.get("metrics") or {},
                 "metrics_provenance": row.get("metrics_provenance"),
                 "enrichment": _enrichment_evidence(row),

@@ -143,7 +143,8 @@ def validate_result(layer: str, result: dict) -> dict:
     allowed_provenance = {"source", "model", "language", "duration_sec", "captured_at",
                           "processor_version", "sample_scope", "audio_status", "source_url",
                           "audio_present", "media_sha256", "reason", "version",
-                          "account_handle", "video_id", "post_url", "observed_at", "processed_at"}
+                          "account_handle", "video_id", "post_url", "observed_at", "processed_at",
+                          "scope", "coordinate", "slide_count"}
     if set(provenance) - allowed_provenance:
         raise ValueError("unsupported provenance field")
     for value in provenance.values():
@@ -177,14 +178,29 @@ def validate_result(layer: str, result: dict) -> dict:
         if not isinstance(evidence, dict) or evidence.get("sampling_complete") is not True:
             raise ValueError("OCR evidence required")
         frames, results = evidence.get("frames"), evidence.get("results")
-        if (not isinstance(frames, list) or not frames or not all(_number(x) and x >= 0 for x in frames)
-                or frames != sorted(set(frames)) or not isinstance(results, list)
+        if (not isinstance(frames, list) or not frames or not isinstance(results, list)
                 or len(results) != len(frames)):
             raise ValueError("incomplete OCR samples")
-        for second, frame in zip(frames, results):
-            if (not isinstance(frame, dict) or frame.get("second") != second
-                    or not isinstance(frame.get("text"), str)):
-                raise ValueError("invalid OCR sample")
+        if evidence.get("scope") == "photo_slides":
+            count = evidence.get("slide_count")
+            if (evidence.get("coordinate") != "slide_index" or type(count) is not int
+                    or not 1 <= count <= 35 or frames != list(range(count))
+                    or any(type(index) is not int for index in frames)):
+                raise ValueError("incomplete photo slide OCR")
+            for index, frame in enumerate(results):
+                if (not isinstance(frame, dict) or type(frame.get("slide_index")) is not int
+                        or frame["slide_index"] != index or "second" in frame
+                        or not isinstance(frame.get("text"), str)):
+                    raise ValueError("invalid photo slide OCR")
+        else:
+            if (evidence.get("scope") not in (None, "opening_frames")
+                    or not all(_number(x) and x >= 0 for x in frames)
+                    or frames != sorted(set(frames))):
+                raise ValueError("invalid OCR timestamps")
+            for second, frame in zip(frames, results):
+                if (not isinstance(frame, dict) or frame.get("second") != second
+                        or "slide_index" in frame or not isinstance(frame.get("text"), str)):
+                    raise ValueError("invalid OCR sample")
         if any(frame["text"].strip() for frame in results) != present:
             raise ValueError("OCR text contradicts evidence outcome")
     if layer == "components":

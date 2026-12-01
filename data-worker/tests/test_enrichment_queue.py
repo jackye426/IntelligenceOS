@@ -19,7 +19,8 @@ from enrichment_queue import (
     complete_job, enqueue_post, fail_job, validate_result,
 )
 
-MIGRATION = Path(__file__).resolve().parents[2] / "sql" / "018_surgeon_content_enrichment.sql"
+MIGRATIONS = [Path(__file__).resolve().parents[2] / "sql" / name for name in (
+    "018_surgeon_content_enrichment.sql", "019_surgeon_photo_slide_evidence.sql")]
 
 
 def result(layer, text="verified"):
@@ -88,6 +89,49 @@ def test_safe_absences_need_successfully_processed_samples():
     })["status"] == "not_present"
 
 
+def photo_result(text="slide text", count=3):
+    return {"status": "present" if text else "not_present", "fields": {},
+            "metadata": {"ocr_evidence": {
+                "scope": "photo_slides", "coordinate": "slide_index", "sampling_complete": True,
+                "slide_count": count, "frames": list(range(count)),
+                "results": [{"slide_index": index, "text": text} for index in range(count)],
+            }}, "provenance": {"source": "photo_images+tesseract", "scope": "photo_slides",
+                                "coordinate": "slide_index", "slide_count": count}}
+
+
+@pytest.mark.parametrize("text", ["slide text", ""])
+def test_photo_ocr_has_slide_coordinates_without_invented_seconds(text):
+    packet = photo_result(text)
+    assert validate_result("ocr", packet) == packet
+    assert all("second" not in row for row in packet["metadata"]["ocr_evidence"]["results"])
+
+
+def _invalid_photo_packets():
+    packet = photo_result()
+    packet["metadata"]["ocr_evidence"]["results"].pop()
+    yield packet
+    packet = photo_result()
+    packet["metadata"]["ocr_evidence"]["frames"] = [0, 2, 3]
+    yield packet
+    packet = photo_result()
+    packet["metadata"]["ocr_evidence"]["results"][0]["second"] = 0
+    yield packet
+    packet = photo_result()
+    packet["metadata"]["ocr_evidence"]["coordinate"] = "seconds"
+    yield packet
+    packet = photo_result(count=36)
+    yield packet
+    packet = photo_result()
+    packet["metadata"]["ocr_evidence"]["sampling_complete"] = False
+    yield packet
+
+
+@pytest.mark.parametrize("packet", list(_invalid_photo_packets()))
+def test_photo_ocr_rejects_partial_samples_and_fabricated_timestamps(packet):
+    with pytest.raises(ValueError):
+        validate_result("ocr", packet)
+
+
 class PgClient:
     """Exercise the exact adapter through the actual SQL RPCs, without network APIs."""
     def __init__(self, connection):
@@ -135,7 +179,8 @@ def postgres_database():
             metadata jsonb NOT NULL DEFAULT '{}', updated_at timestamptz NOT NULL DEFAULT now());
             ALTER TABLE public.content_posts ENABLE ROW LEVEL SECURITY;
             GRANT SELECT, INSERT, UPDATE, DELETE ON public.content_posts TO service_role;""")
-        connection.execute(MIGRATION.read_text())
+        for migration in MIGRATIONS:
+            connection.execute(migration.read_text())
         # Match the production trigger's significant behavior: a stub cannot
         # replace an existing caption, even when supplied a different caption.
         connection.execute("""CREATE FUNCTION public.test_preserve_stub_caption() RETURNS trigger
@@ -357,7 +402,7 @@ def test_sql_all_actual_collector_packets_persist_through_rpc(db, monkeypatch):
     identifier = post(connection)
     enqueue_post(client, identifier)
     monkeypatch.setattr(collector, "_metadata", lambda *_: {"description": "Stop."})
-    def media(path, payload, url):
+    def media(path, payload, url, **_kwargs):
         target = path / "media.mp4"
         target.write_bytes(b"media")
         return target, {"duration_sec": 3, "audio_present": True, "media_sha256": "0" * 64}
@@ -367,6 +412,7 @@ def test_sql_all_actual_collector_packets_persist_through_rpc(db, monkeypatch):
         return b"A banner" if command[0] == "tesseract" else b""
     monkeypatch.setattr(collector, "_media", media)
     monkeypatch.setattr(collector, "_run", run)
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda *_: object())
     monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
         ([{"start": 0, "end": 1, "text": "Stop."}], "Stop."))
     monkeypatch.setattr(collector, "_component_completion", lambda *_: json.dumps({
@@ -388,7 +434,7 @@ def test_sql_actual_confirmed_absences_persist_all_layers(db, monkeypatch):
     identifier = post(connection)
     enqueue_post(client, identifier)
     monkeypatch.setattr(collector, "_metadata", lambda *_: {"description": ""})
-    def media(path, payload, url):
+    def media(path, payload, url, **_kwargs):
         target = path / "media.mp4"
         target.write_bytes(b"media")
         return target, {"duration_sec": 3, "audio_present": False, "media_sha256": "0" * 64}
@@ -511,3 +557,75 @@ def test_sql_authority_guard_does_not_change_docmap_writer_behavior(db):
     connection.execute("update public.content_posts set caption='docmap still writes',metadata='{}' where id=%s", [identifier])
     saved = connection.execute("select caption,metadata from public.content_posts where id=%s", [identifier]).fetchone()
     assert saved["caption"] == "docmap still writes" and saved["metadata"] == {}
+
+
+@pytest.mark.parametrize("text", ["slide text", ""])
+def test_sql_photo_ocr_persists_all_slide_coordinates(db, text):
+    connection, client = db
+    identifier = post(connection)
+    enqueue_post(client, identifier)
+    job = next(job for job in claim_jobs(client, "worker") if job["layer"] == "ocr")
+    packet = photo_result(text)
+    response = complete_job(client, job, packet)
+    assert response["post"]["metadata"]["ocr_evidence"] == packet["metadata"]["ocr_evidence"]
+    state = response["post"]["metadata"]["enrichment"]["layers"]["ocr"]
+    assert state["status"] == packet["status"]
+    assert state["coordinate"] == "slide_index" and state["slide_count"] == 3
+    assert all("second" not in row for row in response["post"]["metadata"]["ocr_evidence"]["results"])
+
+
+@pytest.mark.parametrize("packet", list(_invalid_photo_packets()))
+def test_sql_photo_ocr_rejects_partial_or_timed_packets_without_ack(db, packet):
+    connection, client = db
+    identifier = post(connection)
+    enqueue_post(client, identifier)
+    job = next(job for job in claim_jobs(client, "worker") if job["layer"] == "ocr")
+    # Bypass Python validation deliberately to prove the database boundary.
+    with pytest.raises(Exception):
+        client.rpc("surgeon_complete_content", {"p_job_id": job["id"],
+                   "p_owner": job["lease_owner"], "p_generation": job["lease_generation"],
+                   "p_result": packet}).execute()
+    assert connection.execute("select status from public.surgeon_content_enrichment_jobs where id=%s", [job["id"]]).fetchone()["status"] == "processing"
+    assert "ocr_evidence" not in connection.execute("select metadata from public.content_posts where id=%s", [identifier]).fetchone()["metadata"]
+
+
+@pytest.mark.parametrize("text", ["photo slide text", ""])
+def test_sql_actual_photo_collector_persists_slide_evidence(db, monkeypatch, text):
+    import json
+    import peer_enrichment_collect as collector
+    connection, client = db
+    identifier = post(connection, "robotic.endosurgeon")
+    enqueue_post(client, identifier)
+    job = next(job for job in claim_jobs(client, "worker") if job["layer"] == "ocr")
+    saved = connection.execute("select * from public.content_posts where id=%s", [identifier]).fetchone()
+    monkeypatch.setattr(collector, "_metadata", lambda *_: {
+        "formats": [{"vcodec": "none", "acodec": "aac"}], "description": "photo caption"})
+    monkeypatch.setattr(collector, "_photo_source", lambda *_: [
+        {"url": f"https://images.tiktokcdn.com/{index}.jpg", "width": 100, "height": 100}
+        for index in range(3)])
+    monkeypatch.setattr(collector, "_public_bytes", lambda *_a, **_k: b"image")
+    def run(command, **kwargs):
+        if command[0] == "ffprobe":
+            return json.dumps({"streams": [{"codec_type": "video", "width": 100, "height": 100}]}).encode()
+        if command[0] == "ffmpeg":
+            Path(command[-1]).write_bytes(b"frame")
+        return text.encode() if command[0] == "tesseract" else b""
+    monkeypatch.setattr(collector, "_run", run)
+    packet = collector.collect_layer(saved, "ocr")
+    response = complete_job(client, job, packet)
+    evidence = response["post"]["metadata"]["ocr_evidence"]
+    assert evidence["scope"] == "photo_slides" and evidence["slide_count"] == 3
+    assert evidence["results"] == [{"slide_index": index, "text": text} for index in range(3)]
+
+
+def test_sql_photo_source_url_must_keep_the_same_creator_and_post(db):
+    connection, client = db
+    identifier = post(connection)
+    enqueue_post(client, identifier)
+    job = next(job for job in claim_jobs(client, "worker") if job["layer"] == "ocr")
+    packet = photo_result(count=35)
+    packet["provenance"]["source_url"] = f"https://www.tiktok.com/@someoneelse/photo/{job['platform_post_id']}"
+    with pytest.raises(Exception, match="invalid_enrichment_provenance"):
+        complete_job(client, job, packet)
+    packet["provenance"]["source_url"] = f"https://www.tiktok.com/@{job['account_handle']}/photo/{job['platform_post_id']}"
+    assert complete_job(client, job, packet)["status"] == "completed"

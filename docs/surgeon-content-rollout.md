@@ -1,6 +1,6 @@
 # Surgeon content pipeline rollout
 
-The worker enriches `endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon` through a backend-only Postgres queue. Apply `sql/018_surgeon_content_enrichment.sql` before enabling it. Public metrics remain in the existing snapshot tables. Comments are fetched and reviewed through `get_peer_top_comments_tool`, without a raw-comment archive.
+The worker enriches `endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon` through a backend-only Postgres queue. Apply `sql/018_surgeon_content_enrichment.sql` and `sql/019_surgeon_photo_slide_evidence.sql` before enabling the full backlog. Public metrics remain in the existing snapshot tables. Comments are fetched and reviewed through `get_peer_top_comments_tool`, without a raw-comment archive.
 
 ## Deployment order
 

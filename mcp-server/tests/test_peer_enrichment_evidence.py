@@ -115,3 +115,90 @@ def test_defensive_validation_rejects_wrong_identity(field, value):
     row[field] = value
     with pytest.raises(RuntimeError, match="refusing mixed output"):
         ts._validate_account_rows([row], ACCOUNTS[0], video_id="123456")
+
+
+def photo_post():
+    row = evidence_post("robotic.endosurgeon")
+    row["metadata"]["ocr_evidence"] = {
+        "scope": "photo_slides", "coordinate": "slide_index", "frames": [0, 1],
+        "results": [{"slide_index": 0, "text": "First slide"},
+                    {"slide_index": 1, "text": "Second slide"}],
+        "sampling_complete": True, "slide_count": 2, "model": "tesseract",
+    }
+    return row
+
+
+def test_photo_packet_uses_complete_slide_indices_never_video_seconds(monkeypatch):
+    row = photo_post()
+    serve(monkeypatch, [row])
+    packet = main.get_peer_content_batch_tool("robotic.endosurgeon", ["123456"])["posts"][0]
+    assert packet["ocr_scope"] == "photo_slides"
+    assert packet["ocr_coordinate"] == "slide_index"
+    assert packet["ocr_frames"] == [0, 1]
+    assert packet["ocr_slide_count"] == 2
+    assert packet["ocr_sampling_complete"] is True
+    assert packet["ocr_results"] == row["metadata"]["ocr_evidence"]["results"]
+    assert "all observed photo slides" in packet["ocr_note"]
+    assert "not seconds" in packet["ocr_note"]
+    assert "editing are not established" in packet["ocr_note"]
+    manifest = pl.get_peer_corpus_manifest("robotic.endosurgeon")
+    assert manifest["coverage"]["onscreen_ocr"] == 1
+    assert manifest["coverage"]["photo_ocr"] == 1
+    assert manifest["coverage"]["opening_ocr"] == 0
+    assert manifest["posts"][0]["has_photo_ocr"] is True
+    assert manifest["posts"][0]["has_opening_ocr"] is False
+    assert pl.get_peer_library_brief("robotic.endosurgeon")["coverage"]["photo_ocr"] == 1
+
+
+@pytest.mark.parametrize("patch", [
+    {"slide_count": 3}, {"slide_count": True}, {"frames": [1, 2]},
+    {"frames": [False, 1]}, {"sampling_complete": False}, {"coordinate": "seconds"},
+    {"results": [{"slide_index": 0, "text": "only first slide"}]},
+    {"results": [{"slide_index": 0, "text": "First", "second": 0},
+                 {"slide_index": 1, "text": "Second"}]},
+    {"results": [{"slide_index": 0, "text": "First"},
+                 {"slide_index": 0, "text": "Repeated index"}]},
+])
+def test_malformed_photo_evidence_is_excluded_and_reports_processing_failure(monkeypatch, patch):
+    row = photo_post()
+    row["metadata"]["ocr_evidence"].update(patch)
+    serve(monkeypatch, [row])
+    packet = pl.get_peer_content_batch("robotic.endosurgeon", ["123456"])["posts"][0]
+    assert packet["ocr_scope"] == "photo_slides"
+    assert packet["ocr_sampling_complete"] is False
+    assert packet["ocr_frames"] == []
+    assert packet["ocr_results"] == []
+    assert packet["enrichment"]["layers"]["ocr"]["status"] == "processing_failed"
+    manifest = pl.get_peer_corpus_manifest("robotic.endosurgeon")
+    assert manifest["coverage"]["onscreen_ocr"] == 0
+    assert manifest["coverage"]["photo_ocr"] == 0
+    assert manifest["coverage"]["opening_ocr"] == 0
+
+
+def test_video_ocr_retains_opening_scope_and_elapsed_seconds(monkeypatch):
+    row = evidence_post("endobowelsurgeon")
+    serve(monkeypatch, [row])
+    packet = pl.get_peer_content_batch("endobowelsurgeon", ["123456"])["posts"][0]
+    assert packet["ocr_scope"] == "opening_frames"
+    assert packet["ocr_coordinate"] == "seconds"
+    assert packet["ocr_frames"] == [0, 0.5, 1, 2]
+    assert packet["ocr_results"] == [{"second": 0, "text": "Opening text"}]
+    assert "hook timestamps" in packet["ocr_note"]
+    coverage = pl.get_peer_corpus_manifest("endobowelsurgeon")["coverage"]
+    assert coverage["opening_ocr"] == coverage["onscreen_ocr"] == 1
+    assert coverage["photo_ocr"] == 0
+
+
+def test_complete_text_free_photos_remain_valid_absence(monkeypatch):
+    row = photo_post()
+    for item in row["metadata"]["ocr_evidence"]["results"]:
+        item["text"] = ""
+    row["metadata"]["enrichment"]["layers"]["ocr"]["status"] = "not_present"
+    serve(monkeypatch, [row])
+    packet = pl.get_peer_content_batch("robotic.endosurgeon", ["123456"])["posts"][0]
+    assert packet["ocr_sampling_complete"] is True
+    assert packet["enrichment"]["layers"]["ocr"]["status"] == "not_present"
+    assert len(packet["ocr_results"]) == 2
+    coverage = pl.get_peer_library_brief("robotic.endosurgeon")["coverage"]
+    assert coverage["onscreen_ocr"] == 0
+    assert coverage["enrichment_layers"]["ocr"]["not_present"] == 1

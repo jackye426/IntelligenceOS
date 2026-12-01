@@ -37,6 +37,13 @@ def _call(connection, name, arguments):
         "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
 
 
+def _error_fields(exc):
+    result = {"error_type": type(exc).__name__}
+    if isinstance(exc, httpx.HTTPStatusError):
+        result["http_status"] = exc.response.status_code
+    return result
+
+
 def verify_live_acceptance(client, *, connection=None):
     token = os.getenv("MCP_AUTH_TOKEN", "").strip()
     if connection is None and not token:
@@ -47,10 +54,12 @@ def verify_live_acceptance(client, *, connection=None):
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream",
                      "MCP-Protocol-Version": "2025-03-26"}, timeout=100, follow_redirects=False)
     outcomes = {}
+    stage = "initialize"
     try:
         _payload(connection.post("/mcp", json={"jsonrpc": "2.0", "id": "initialize", "method": "initialize",
             "params": {"protocolVersion": "2025-03-26", "capabilities": {},
                        "clientInfo": {"name": "surgeon-acceptance", "version": "1"}}}))
+        stage = "tools/list"
         listing = _payload(connection.post("/mcp", json={"jsonrpc": "2.0", "id": "tools",
                                                       "method": "tools/list", "params": {}}))
         names = {t["name"] for t in listing.get("tools") or []}
@@ -58,6 +67,7 @@ def verify_live_acceptance(client, *, connection=None):
             raise RuntimeError("required MCP tools missing")
         for account in ACCOUNTS:
             try:
+                stage = "evidence"
                 rows = catalogue_rows(client, account)
                 candidates = [row for row in rows if all(
                     ((row.get("metadata") or {}).get("enrichment", {}).get("layers", {}).get(layer) or {}).get("status") == "present"
@@ -83,6 +93,7 @@ def verify_live_acceptance(client, *, connection=None):
                 age = (datetime.now(timezone.utc) - captured).total_seconds()
                 if provenance.get("source") != "yt_dlp" or not 0 <= age <= 48 * 3600 or (post.get("metrics") or {}).get("views") is None:
                     raise RuntimeError("fresh public metrics required")
+                stage = "comments"
                 comments = _call(connection, "get_peer_top_comments_tool", {"account": account, "video_id": vid})
                 fetched, eligible, returned = (comments.get(k) for k in ("fetched_count", "eligible_count", "returned_count"))
                 released = comments.get("comments")
@@ -103,9 +114,9 @@ def verify_live_acceptance(client, *, connection=None):
                 outcomes[account] = {"status": "passed", "video_id": vid,
                     "comment_sample_fetched": comments.get("fetched_count"), "comments_returned": comments.get("returned_count")}
             except Exception as exc:
-                outcomes[account] = {"status": "failed", "error_type": type(exc).__name__}
+                outcomes[account] = {"status": "failed", "stage": stage, **_error_fields(exc)}
     except Exception as exc:
-        outcomes = {"status": "failed", "error_type": type(exc).__name__}
+        outcomes = {"status": "failed", "stage": stage, **_error_fields(exc)}
     finally:
         if owned:
             connection.close()
