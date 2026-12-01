@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,7 +52,7 @@ def _catalog_metrics(entry: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             return None
 
-    views = _int("view_count") or 0
+    views = _int("view_count")
     saves = _int("save_count")
     metrics: dict[str, Any] = {
         "views": views,
@@ -174,30 +175,138 @@ def _post_payload(
     }
 
 
+def _post_identity(payload: dict[str, Any]) -> dict[str, str]:
+    """Only real, canonical TikTok posts pass through the catalogue writer.
+
+    The owned strategy sentinel is written separately by _sync_strategy_state.
+    Do not let a file select another account or relabel an existing post.
+    """
+    account = payload.get("account_handle")
+    video_id = payload.get("platform_post_id")
+    if (payload.get("platform") != "tiktok" or not isinstance(account, str)
+            or account != config.ACCOUNT or not re.fullmatch(r"[a-z0-9._]+", account)
+            or not isinstance(video_id, str) or not re.fullmatch(r"[0-9]{1,25}", video_id)):
+        raise ValueError("invalid scoped TikTok post identity")
+    scope = "docmap" if account == "docmap" else f"peer:{account}"
+    if payload.get("owner_scope") != scope:
+        raise ValueError("TikTok post owner scope does not match account")
+    url = f"https://www.tiktok.com/@{account}/video/{video_id}"
+    if payload.get("post_url") != url:
+        raise ValueError("TikTok post URL is not canonical for its identity")
+    return {"platform": "tiktok", "account_handle": account, "owner_scope": scope,
+            "platform_post_id": video_id, "post_url": url}
+
+
+def _scoped_query(query, identity: dict[str, str]):
+    for key, value in identity.items():
+        query = query.eq(key, value)
+    return query
+
+
+def _checked_post_rows(rows, identity: dict[str, str]) -> list[dict[str, Any]]:
+    rows = rows or []
+    if len(rows) > 1 or any(any(row.get(k) != v for k, v in identity.items()) for row in rows):
+        raise RuntimeError("scoped TikTok read returned conflicting post identity")
+    return rows
+
+
+def _nonempty(value: Any) -> bool:
+    return value is not None and value != "" and value != [] and value != {}
+
+
+def _merge_metadata(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """The legacy export fills missing evidence; the queue owns replacements."""
+    protected = {"transcript_segments", "ocr_evidence", "components", "enrichment",
+                 "peer_evidence_version"}
+    merged = dict(stored)
+    for key, value in incoming.items():
+        prior = stored.get(key)
+        if key in protected and _nonempty(prior):
+            continue
+        if key == "transcript_status" and prior in {"transcribed", "present", "not_present"}:
+            continue
+        if key == "whisper_model" and stored.get("transcript_segments"):
+            continue
+        if key == "is_catalog_stub" and prior is False:
+            continue
+        if isinstance(prior, dict) and isinstance(value, dict):
+            merged[key] = _merge_metadata(prior, value)
+        elif _nonempty(value) or not _nonempty(prior):
+            merged[key] = value
+    return merged
+
+
+def _merge_post(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(incoming)
+    prior_meta = stored.get("metadata") or {}
+    incoming_meta = incoming.get("metadata") or {}
+    merged["metadata"] = _merge_metadata(prior_meta, incoming_meta)
+    stub = incoming_meta.get("is_catalog_stub") is True
+    # Preserve transcript text with the timing evidence it belongs to. Queue
+    # captions are authoritative too; an older local file must not replace them.
+    queue_owned = bool(prior_meta.get("enrichment"))
+    for field in ("caption", "transcript", "title", "topic", "hook", "format", "posted_at"):
+        prior = stored.get(field)
+        if _nonempty(prior) and (stub or not _nonempty(incoming.get(field))
+                                 or (field in {"caption", "transcript"} and queue_owned)
+                                 or (field == "transcript" and prior_meta.get("transcript_segments"))):
+            merged[field] = prior
+    merged["metrics"] = _merge_metadata(stored.get("metrics") or {}, incoming.get("metrics") or {})
+    return merged
+
+
+def _verify_post_readback(saved: dict[str, Any], expected: dict[str, Any]) -> None:
+    for key, value in expected.items():
+        if key == "updated_at":
+            continue  # A database trigger may supply its own write timestamp.
+        actual = saved.get(key)
+        if key == "posted_at" and value and actual:
+            try:
+                if datetime.fromisoformat(value.replace("Z", "+00:00")) == datetime.fromisoformat(
+                    actual.replace("Z", "+00:00")
+                ):
+                    continue
+            except (ValueError, AttributeError):
+                pass
+        if actual != value:
+            raise RuntimeError(f"TikTok evidence readback mismatch: {key}")
+
+
 def _upsert_post(payload: dict[str, Any], *, skip_embed: bool) -> tuple[str, bool, int]:
+    identity = _post_identity(payload)
     client = get_client()
-    platform_post_id = payload["platform_post_id"]
-    account = payload.get("account_handle") or config.ACCOUNT
-    scope = payload.get("owner_scope") or config.owner_scope()
+    platform_post_id = identity["platform_post_id"]
+    account, scope = identity["account_handle"], identity["owner_scope"]
     embeds_written = 0
-
-    existing = (
-        client.table("content_posts")
-        .select("id")
-        .eq("platform", "tiktok")
-        .eq("account_handle", account)
-        .eq("platform_post_id", platform_post_id)
-        .limit(1)
-        .execute()
-    )
-
-    if existing.data:
-        post_id = existing.data[0]["id"]
-        client.table("content_posts").update(payload).eq("id", post_id).execute()
+    existing = _checked_post_rows(_scoped_query(
+        client.table("content_posts").select("*"), identity
+    ).limit(2).execute().data, identity)
+    if existing:
+        stored = existing[0]
+        version = stored.get("updated_at")
+        if not stored.get("id") or not version:
+            raise RuntimeError("TikTok post has no optimistic write guard")
+        post_id = stored["id"]
+        payload = _merge_post(stored, payload)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        result = _scoped_query(client.table("content_posts").update(payload), identity).eq(
+            "id", post_id
+        ).eq("updated_at", version).execute().data or []
+        if len(result) != 1 or result[0].get("id") != post_id:
+            raise RuntimeError("TikTok post changed concurrently or scoped update failed")
         inserted = False
     else:
-        post_id = client.table("content_posts").insert(payload).execute().data[0]["id"]
+        result = client.table("content_posts").insert(payload).execute().data or []
+        if len(result) != 1 or not result[0].get("id"):
+            raise RuntimeError("TikTok insert did not create exactly one post")
+        post_id = result[0]["id"]
         inserted = True
+    saved = _checked_post_rows(_scoped_query(
+        client.table("content_posts").select("*"), identity
+    ).eq("id", post_id).limit(2).execute().data, identity)
+    if len(saved) != 1:
+        raise RuntimeError("TikTok post missing after write")
+    _verify_post_readback(saved[0], payload)
 
     if skip_embed:
         return post_id, inserted, embeds_written
@@ -399,33 +508,44 @@ def _sync_strategy_state(*, brief: dict[str, Any], skip_embed: bool) -> int:
     )
 
 
-def _prune_stale_tiktok(canonical_ids: set[str], *, account: str) -> int:
-    """Delete rows for `account` that are no longer in its catalog.
-
-    The account filter is mandatory. Unscoped, this deleted every TikTok row
-    outside the current run, so syncing a peer library wiped DocMap's catalog.
-    """
+def _prune_stale_tiktok(
+    canonical_ids: set[str], *, account: str, catalog_complete: bool = False
+) -> int:
+    """An explicitly complete inventory is required before scoped deletion."""
     if not account:
         raise ValueError("account is required: an unscoped prune deletes other libraries.")
+    if account != config.ACCOUNT:
+        raise ValueError("prune account does not match active account")
+    if not catalog_complete:
+        raise ValueError("catalog_complete is required before pruning TikTok posts")
+    scope = "docmap" if account == "docmap" else f"peer:{account}"
     client = get_client()
     rows = (
         client.table("content_posts")
-        .select("id, platform_post_id, metadata")
+        .select("*")
         .eq("platform", "tiktok")
         .eq("account_handle", account)
+        .eq("owner_scope", scope)
         .execute()
         .data
         or []
     )
     removed = 0
     for row in rows:
+        identity = _post_identity(row)
         pid = str(row.get("platform_post_id") or "")
         if pid in canonical_ids:
             continue
         meta = row.get("metadata") or {}
         if meta.get("is_catalog_stub"):
             continue
-        client.table("content_posts").delete().eq("id", row["id"]).execute()
+        if not row.get("updated_at"):
+            raise RuntimeError("TikTok prune has no optimistic write guard")
+        deleted = _scoped_query(client.table("content_posts").delete(), identity).eq(
+            "id", row["id"]
+        ).eq("updated_at", row["updated_at"]).execute().data or []
+        if len(deleted) != 1 or deleted[0].get("id") != row["id"]:
+            raise RuntimeError("scoped TikTok prune failed or post changed concurrently")
         removed += 1
     return removed
 
@@ -436,7 +556,11 @@ def run_sync(
     dry_run: bool = False,
     skip_embed: bool = False,
     embed_comments: bool | None = None,
+    prune_complete_catalog: bool = False,
+    catalog_complete: bool = False,
 ) -> dict[str, int]:
+    if prune_complete_catalog and not catalog_complete:
+        raise ValueError("catalog_complete is required before pruning a sync")
     account = config.ACCOUNT
     is_peer = config.is_peer_account()
     # Peer libraries: comments are an optional drill-down, never embedded by default.
@@ -536,13 +660,17 @@ def run_sync(
                 counts["rows_updated"] += 1
             counts["embeddings_written"] += embeds
 
-        counts["rows_pruned"] = _prune_stale_tiktok(canonical_ids, account=account)
-        counts["embeddings_pruned"] = delete_orphan_tiktok_embeddings(
-            post_ids=post_ids,
-            comment_entity_ids=comment_entity_ids,
-            video_ids=set(dataset.videos.keys()),
-            owner_scope=config.owner_scope(),
-        )
+        counts["embeddings_pruned"] = 0
+        if prune_complete_catalog:
+            counts["rows_pruned"] = _prune_stale_tiktok(
+                canonical_ids, account=account, catalog_complete=catalog_complete
+            )
+            counts["embeddings_pruned"] = delete_orphan_tiktok_embeddings(
+                post_ids=post_ids,
+                comment_entity_ids=comment_entity_ids,
+                video_ids=set(dataset.videos.keys()),
+                owner_scope=config.owner_scope(),
+            )
 
         finish_run(run_id, "success", counts)
         return counts
