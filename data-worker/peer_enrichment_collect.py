@@ -1,0 +1,346 @@
+"""One scoped public-video enrichment layer, with temporary media only.
+
+The scheduler runs this module in a disposable child process. No database writes,
+catalogue refresh, embedding, or DocMap data-directory access happens here.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ACCOUNTS = frozenset({"endobowelsurgeon", "drleewarren", "robotic.endosurgeon"})
+LAYERS = frozenset({"caption", "transcript", "ocr", "components"})
+OPENING_SECONDS = (0.0, 0.5, 1.0, 2.0)
+MAX_MEDIA_BYTES = 80 * 1024**2
+MAX_DURATION_SECONDS = 1800
+VERSION = 1
+
+
+class EnrichmentError(RuntimeError):
+    """A stable reason code, never a provider response or command output."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _identity(post: dict) -> tuple[str, str, str]:
+    if not isinstance(post, dict):
+        raise EnrichmentError("invalid_post")
+    handle = post.get("account_handle")
+    video_id = post.get("platform_post_id")
+    if (post.get("platform") != "tiktok" or handle not in ACCOUNTS
+            or post.get("owner_scope") != f"peer:{handle}"
+            or not isinstance(video_id, str) or not re.fullmatch(r"[0-9]{5,25}", video_id)):
+        raise EnrichmentError("invalid_scope")
+    url = f"https://www.tiktok.com/@{handle}/video/{video_id}"
+    if post.get("post_url") != url:
+        raise EnrichmentError("invalid_url")
+    return handle, video_id, url
+
+
+def _run(command: list[str], *, timeout: int, max_bytes: int = 4 * 1024**2) -> bytes:
+    try:
+        output = subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        raise EnrichmentError("provider_timeout") from None
+    except (subprocess.CalledProcessError, OSError):
+        raise EnrichmentError("provider_command_failed") from None
+    if len(output) > max_bytes:
+        raise EnrichmentError("provider_output_too_large")
+    return output
+
+
+def _json(raw: bytes) -> dict:
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise EnrichmentError("invalid_provider_json") from None
+    if not isinstance(value, dict):
+        raise EnrichmentError("invalid_provider_json")
+    return value
+
+
+def _yt_args() -> list[str]:
+    return [sys.executable, "-m", "yt_dlp", "--compat-options", "no-certifi", "--ignore-config", "--no-playlist",
+            "--no-warnings", "--socket-timeout", "20", "--retries", "0",
+            "--fragment-retries", "0"]
+
+
+def _metadata(handle: str, video_id: str, url: str) -> dict:
+    payload = _json(_run([*_yt_args(), "--dump-single-json", "--skip-download", url], timeout=60))
+    uploader = str(payload.get("uploader_id") or "").lower().lstrip("@")
+    if (str(payload.get("id") or "") != video_id or payload.get("webpage_url") != url
+            or uploader != handle):
+        raise EnrichmentError("provider_identity_mismatch")
+    return payload
+
+
+def _number(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _advertised_audio(payload: dict) -> bool | None:
+    """Unknown audio is not proof of a silent/no-audio source."""
+    formats = payload.get("formats") or [payload]
+    declarations = [row.get("acodec") for row in formats if isinstance(row, dict)]
+    if any(value and value != "none" for value in declarations):
+        return True
+    if declarations and all(value == "none" for value in declarations):
+        return False
+    return None
+
+
+def _media(path: Path, payload: dict, url: str) -> tuple[Path, dict]:
+    _run([*_yt_args(), "-f", "b[vcodec!=none][acodec!=none]/bv*+ba/b",
+          "--merge-output-format", "mp4", "--max-filesize", "80M",
+          "-o", str(path / "media.%(ext)s"), url], timeout=180)
+    media = [p for p in path.glob("media.*") if p.suffix in {".mp4", ".webm", ".mov", ".mkv"}]
+    if len(media) != 1 or not 0 < media[0].stat().st_size <= MAX_MEDIA_BYTES:
+        raise EnrichmentError("invalid_media_size")
+    probe = _json(_run(["ffprobe", "-v", "error", "-show_streams", "-show_format",
+                        "-of", "json", str(media[0])], timeout=30))
+    streams = probe.get("streams") or []
+    if not any(row.get("codec_type") == "video" for row in streams):
+        raise EnrichmentError("missing_video_stream")
+    duration = _number((probe.get("format") or {}).get("duration"))
+    if duration is None or not 0 < duration <= MAX_DURATION_SECONDS:
+        raise EnrichmentError("invalid_media_duration")
+    audio = any(row.get("codec_type") == "audio" for row in streams)
+    advertised = _advertised_audio(payload)
+    if not audio and advertised is not False:
+        raise EnrichmentError("expected_audio_missing" if advertised else "audio_presence_unknown")
+    return media[0], {"duration_sec": duration, "audio_present": audio,
+                      "media_sha256": hashlib.sha256(media[0].read_bytes()).hexdigest()}
+
+
+def _validate_segments(segments, transcript: str, duration: float) -> list[dict]:
+    if not isinstance(segments, list) or not isinstance(transcript, str):
+        raise EnrichmentError("invalid_transcription")
+    if not segments and not transcript.strip():
+        return []
+    if not segments or not transcript.strip():
+        raise EnrichmentError("incomplete_transcription")
+    clean = []
+    previous_start = -1.0
+    for segment in segments:
+        if not isinstance(segment, dict):
+            raise EnrichmentError("invalid_transcript_timing")
+        start, end = _number(segment.get("start")), _number(segment.get("end"))
+        text = segment.get("text")
+        if (start is None or end is None or not 0 <= start < end <= duration
+                or start < previous_start or not isinstance(text, str) or not text.strip()):
+            raise EnrichmentError("invalid_transcript_timing")
+        clean.append({"start": start, "end": end, "text": text.strip()})
+        previous_start = start
+    if " ".join(row["text"] for row in clean).strip() != transcript.strip():
+        raise EnrichmentError("transcript_text_mismatch")
+    return clean
+
+
+@contextmanager
+def _peer_context(handle: str, root: Path):
+    # Import config only after setting a disposable root; stage imports follow
+    # activation so DocMap topic gates and paths cannot leak into peer work.
+    account_env = f"MARKETING_PEER_DATA_DIR_{handle.upper()}"
+    prior_env = {key: os.environ.get(key) for key in ("MARKETING_DATA_DIR", "MARKETING_PEER_DATA_DIR", account_env)}
+    os.environ["MARKETING_DATA_DIR"] = str(root / "owned-unused")
+    os.environ["MARKETING_PEER_DATA_DIR"] = str(root / "peers")
+    os.environ[account_env] = str(root / "peers" / handle)
+    from marketing_pipeline import config
+    previous_account, previous_root = config.ACCOUNT, config.DATA_ROOT
+    try:
+        config.activate_account(handle)
+        yield config
+    finally:
+        config.ACCOUNT = previous_account
+        config._apply_data_root(previous_root)
+        for key, value in prior_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _transcript(path: Path, media: Path, payload: dict, details: dict, video_id: str) -> dict:
+    if not details["audio_present"]:
+        return {"status": "not_present", "fields": {"transcript": ""},
+                "metadata": {"transcript_segments": [], "transcript_status": "not_present"},
+                "provenance": {"source": "ffprobe", "reason": "verified_no_audio_stream", **details}}
+    # A decoder failure must never become an assertion that there was no speech.
+    _run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+          "-i", str(media), "-map", "0:a:0", "-f", "null", "-"], timeout=90)
+    from marketing_pipeline import config
+    from marketing_pipeline.tiktok.stages.transcribe_video import transcribe_media
+    segments, text = transcribe_media(media, video_id, caption_hint=payload.get("description"), out_dir=path)
+    segments = _validate_segments(segments, text, details["duration_sec"])
+    status = "present" if segments else "not_present"
+    return {"status": status, "fields": {"transcript": text.strip()},
+            "metadata": {"transcript_segments": segments, "transcript_status": status},
+            "provenance": {"source": "faster_whisper", "model": config.WHISPER_MODEL,
+                           "language": "en",
+                           "reason": "speech_detected" if segments else "no_usable_speech", **details}}
+
+
+def _ocr(path: Path, media: Path, details: dict) -> dict:
+    samples = [second for second in OPENING_SECONDS if second < details["duration_sec"]]
+    frames = []
+    for index, second in enumerate(samples):
+        frame = path / f"opening-{index}.png"
+        _run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(second), "-i", str(media),
+              "-frames:v", "1", "-vf", "scale='min(1080,iw)':-2", "-y", str(frame)], timeout=30)
+        if not frame.is_file() or not frame.stat().st_size:
+            raise EnrichmentError("opening_frame_missing")
+        raw = _run(["tesseract", str(frame), "stdout"], timeout=30, max_bytes=256 * 1024)
+        try:
+            text = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise EnrichmentError("invalid_ocr_text") from None
+        frames.append({"second": second, "text": text})
+    return {"status": "present" if any(row["text"] for row in frames) else "not_present",
+            "fields": {}, "metadata": {"ocr_evidence": {"scope": "opening_frames", "model": "tesseract",
+                "sampling_complete": True, "duration_sec": details["duration_sec"],
+                "frames": samples, "results": frames}},
+            "provenance": {"source": "ffmpeg+tesseract", "model": "tesseract", **details}}
+
+
+def _component_completion(system: str, user: str, model: str) -> str:
+    from marketing_pipeline import config
+    from openai import OpenAI
+    if not config.OPENROUTER_API_KEY:
+        raise EnrichmentError("components_provider_unconfigured")
+    client = OpenAI(api_key=config.OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1",
+                    timeout=60, max_retries=0)
+    try:
+        reply = client.chat.completions.create(model=model, messages=[
+            {"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=4000)
+        content = reply.choices[0].message.content if reply.choices else None
+    finally:
+        client.close()
+    if not isinstance(content, str) or not content.strip():
+        raise EnrichmentError("components_response_empty")
+    return content
+
+
+def _components(post: dict, video_id: str) -> dict:
+    from marketing_pipeline import config
+    from marketing_pipeline.tiktok.models import TikTokVideoRecord
+    from marketing_pipeline.tiktok.stages.extract_hooks import extract_hook
+    from marketing_pipeline.tiktok.stages.extract_components import (
+        _inputs_hash, _normalize_llm_payload, _strip_json, build_user_prompt, prompt_fingerprint, resolve_schema,
+    )
+    from marketing_pipeline.tiktok.stages.video_components_models import VideoComponents
+    meta = post.get("metadata") or {}
+    transcript, caption = post.get("transcript") or "", post.get("caption") or ""
+    ocr = meta.get("ocr_evidence") or {}
+    ocr_results = ocr.get("results") or []
+    onscreen = next((row.get("text") for row in ocr_results if isinstance(row, dict) and row.get("text")), None)
+    if not any((transcript.strip(), caption.strip(), onscreen)):
+        return {"status": "not_present", "fields": {}, "metadata": {"components": {}},
+                "provenance": {"source": "pipeline_llm", "reason": "no_source_content"}}
+    layers = (meta.get("enrichment") or {}).get("layers") or {}
+    duration = _number((layers.get("transcript") or {}).get("duration_sec")
+                       or (layers.get("ocr") or {}).get("duration_sec")
+                       or (post.get("metrics") or {}).get("duration_sec"))
+    duration_int = int(duration) if duration and duration > 0 else None
+    hook = extract_hook(video_id, spoken_hook=None, transcript=transcript, caption=caption, onscreen_hook=onscreen)
+    rec = TikTokVideoRecord.model_validate({"post": {"video_id": video_id, "url": post["post_url"],
+        "caption": caption, "duration_sec": duration_int}, "transcript": {"video_id": video_id,
+        "full_text": transcript, "segments": meta.get("transcript_segments") or []}, "hook": hook.model_dump()})
+    schema, prompt = resolve_schema("generic-clinician")
+    # Keep OCR separate from speech and explicitly restrict its coverage.
+    user = build_user_prompt(video_id, rec) + "\nOpening-frame OCR (sampled evidence only):\n" + json.dumps(ocr_results)[:12000]
+    model = config.MODEL_COMPONENTS
+    raw = _component_completion(prompt, user, model)
+    try:
+        data = _normalize_llm_payload(json.loads(_strip_json(raw)), video_id=video_id, duration=duration_int)
+        fingerprint = prompt_fingerprint(prompt)
+        digest = hashlib.sha256((_inputs_hash(transcript=transcript, caption=caption,
+            hook_detail=hook.model_dump(), duration_sec=duration_int, schema=schema, prompt_hash=fingerprint)
+            + json.dumps(ocr_results, sort_keys=True)).encode()).hexdigest()[:16]
+        data["extraction"] = {"method": "batch_llm_v1", "model": model, "schema_version": schema,
+            "prompt_fingerprint": fingerprint, "account_handle": post["account_handle"],
+            "extracted_at": datetime.now(timezone.utc).isoformat(), "inputs_hash": digest,
+            "confidence": 0.6, "needs_review": True}
+        card = VideoComponents.model_validate(data).model_dump(mode="json")
+        if not any((card["hook"]["text"].strip(), card["main_claim"]["text"].strip(),
+                    card["supporting_explanation"]["summary"].strip())):
+            raise ValueError("empty component extraction")
+        # JSON NaN/Infinity are not evidence, even if a schema coerced them.
+        json.dumps(card, allow_nan=False)
+    except (ValueError, TypeError, AttributeError):
+        raise EnrichmentError("invalid_components_response") from None
+    return {"status": "present", "fields": {}, "metadata": {"components": card},
+            "provenance": {"source": "pipeline_llm", "model": model}}
+
+
+def collect_layer(post: dict, layer: str) -> dict:
+    handle, video_id, url = _identity(post)
+    if layer not in LAYERS:
+        raise EnrichmentError("invalid_layer")
+    try:
+        with TemporaryDirectory(prefix="peer-enrichment-") as work, redirect_stdout(sys.stderr):
+            root = Path(work)
+            with _peer_context(handle, root):
+                if layer == "components":
+                    result = _components(post, video_id)
+                else:
+                    payload = _metadata(handle, video_id, url)
+                    if layer == "caption":
+                        value = payload.get("description")
+                        if not isinstance(value, str):
+                            raise EnrichmentError("caption_not_observed")
+                        result = {"status": "present" if value.strip() else "not_present",
+                                  "fields": {"caption": value}, "metadata": {},
+                                  "provenance": {"source": "yt_dlp", "reason": "creator_caption"}}
+                    else:
+                        media, details = _media(root, payload, url)
+                        result = (_transcript(root, media, payload, details, video_id) if layer == "transcript"
+                                  else _ocr(root, media, details))
+        result["provenance"].update({"version": VERSION, "processor_version": VERSION,
+            "account_handle": handle, "video_id": video_id, "post_url": url,
+            "captured_at": datetime.now(timezone.utc).isoformat()})
+        return result
+    except EnrichmentError:
+        raise
+    except Exception:
+        raise EnrichmentError("layer_processing_failed") from None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--collect", choices=sorted(LAYERS), required=True)
+    args = parser.parse_args()
+    try:
+        payload = sys.stdin.buffer.read(2 * 1024**2 + 1)
+        if len(payload) > 2 * 1024**2:
+            raise EnrichmentError("input_too_large")
+        job = _json(payload)
+        result = collect_layer(job.get("post", job), args.collect)
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception as exc:
+        reason = exc.reason if isinstance(exc, EnrichmentError) else "invalid_input"
+        print(json.dumps({"error": {"type": "EnrichmentError", "reason": reason}}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

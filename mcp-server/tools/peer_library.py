@@ -39,6 +39,8 @@ MAX_BATCH = 25
 MAX_MANIFEST_PAGE = 400
 MIN_ERA_POSTS = 25
 ERA_NAMES = ("era_1", "era_2", "era_3")
+ENRICHMENT_LAYERS = ("caption", "transcript", "ocr", "components")
+LAYER_STATUSES = ("present", "not_present", "processing_failed", "pending", "unknown")
 
 NOT_MEASURABLE = {
     "follower_time_series": "Not available. Public data shows no follower history.",
@@ -81,6 +83,80 @@ MAX_CORPUS_ROWS = 5000
 def _all_rows(account: str) -> list[dict[str, Any]]:
     """Whole peer catalog. Rolling stats and eras must see every post."""
     return fetch_tiktok_posts(limit=MAX_CORPUS_ROWS, account=account)
+
+
+def _evidence_flags(row: dict[str, Any]) -> dict[str, bool]:
+    meta = row.get("metadata") or {}
+    segments = meta.get("transcript_segments") or []
+    # A flat transcript does not establish timing coverage. Reject malformed
+    # segment timings rather than count an arbitrary JSON array as evidence.
+    timed = bool(segments) and isinstance(segments, list)
+    previous_start = -1.0
+    for segment in segments if timed else []:
+        if not isinstance(segment, dict):
+            timed = False
+            break
+        start, end = segment.get("start"), segment.get("end")
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not math.isfinite(start) or not math.isfinite(end)
+                or start < 0 or end <= start or start < previous_start
+                or not isinstance(segment.get("text"), str) or not segment["text"].strip()):
+            timed = False
+            break
+        previous_start = start
+    ocr = meta.get("ocr_evidence") or {}
+    results = ocr.get("results") or []
+    return {
+        "caption": bool(str(row.get("caption") or "").strip()),
+        "transcript": bool(str(row.get("transcript") or "").strip()),
+        "timed_transcript": timed and bool(str(row.get("transcript") or "").strip()),
+        "ocr": isinstance(results, list) and any(
+            isinstance(result, dict) and bool(str(result.get("text") or "").strip())
+            for result in results
+        ),
+        "components": isinstance(meta.get("components"), dict) and bool(meta["components"]),
+    }
+
+
+def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
+    """Expose stored layer outcomes; legacy emptiness is never valid absence."""
+    flags = _evidence_flags(row)
+    stored = (row.get("metadata") or {}).get("enrichment") or {}
+    versioned = isinstance(stored, dict) and stored.get("version") == 1
+    layers = stored.get("layers") if versioned else {}
+    layers = layers if isinstance(layers, dict) else {}
+    output = {}
+    for name in ENRICHMENT_LAYERS:
+        layer = layers.get(name)
+        if isinstance(layer, dict) and layer.get("status") in LAYER_STATUSES[:3]:
+            # Only the defined provenance fields cross the MCP boundary. Raw
+            # provider errors are not suitable evidence or diagnostic output.
+            output[name] = {key: layer.get(key) for key in (
+                "status", "processed_at", "source", "model", "error_type", "evidence_version"
+            ) if key in layer or key in ("status", "processed_at", "source")}
+        else:
+            output[name] = {
+                "status": "unknown" if flags[name] else "pending",
+                "processed_at": None,
+                "source": None,
+            }
+    return {"version": 1, "stored_version": 1 if versioned else None, "layers": output}
+
+
+def _evidence_coverage(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    flags = [_evidence_flags(row) for row in rows]
+    layer_counts = {name: {status: 0 for status in LAYER_STATUSES} for name in ENRICHMENT_LAYERS}
+    for row in rows:
+        for name, layer in _enrichment_evidence(row)["layers"].items():
+            layer_counts[name][layer["status"]] += 1
+    return {
+        "captions": sum(flag["caption"] for flag in flags),
+        "transcripts": sum(flag["transcript"] for flag in flags),
+        "timed_transcripts": sum(flag["timed_transcript"] for flag in flags),
+        "opening_ocr": sum(flag["ocr"] for flag in flags),
+        "components": sum(flag["components"] for flag in flags),
+        "enrichment_layers": layer_counts,
+    }
 
 
 def _corpus_truncated(rows: list[dict[str, Any]]) -> bool:
@@ -313,6 +389,7 @@ def _manifest_row(
     metrics = row.get("metrics") or {}
     meta = row.get("metadata") or {}
     vid = str(row.get("platform_post_id"))
+    evidence = _evidence_flags(row)
     item: dict[str, Any] = {
         "video_id": vid,
         "posted_at": row.get("posted_at"),
@@ -338,6 +415,12 @@ def _manifest_row(
         "days_since_previous_post": cadence.get("days_since_previous_post"),
         "posts_in_same_week": cadence.get("posts_in_same_week"),
         "has_transcript": bool(row.get("transcript")),
+        "has_caption": evidence["caption"],
+        "has_timed_transcript": evidence["timed_transcript"],
+        "has_opening_ocr": evidence["ocr"],
+        "evidence_status": {
+            name: layer["status"] for name, layer in _enrichment_evidence(row)["layers"].items()
+        },
         "has_components": isinstance(meta.get("components"), dict),
         "is_catalog_stub": bool(meta.get("is_catalog_stub")),
         "is_deep_sample": bool((meta.get("sample_plan") or {}).get("is_deep_sample")),
@@ -431,11 +514,15 @@ def get_peer_corpus_manifest(
             "captions_included": include_captions,
             "sample_only": sample_only,
             "ordering": order,
+            "coverage": _evidence_coverage(rows),
             "field_coverage": {
                 "views": sum(1 for i in items if i["views"] is not None),
                 "duration_sec": sum(1 for i in items if i["duration_sec"] is not None),
                 "saves": sum(1 for i in items if i["saves"] is not None),
                 "transcript": sum(1 for i in items if i["has_transcript"]),
+                "caption": sum(1 for i in items if i["has_caption"]),
+                "timed_transcript": sum(1 for i in items if i["has_timed_transcript"]),
+                "opening_ocr": sum(1 for i in items if i["has_opening_ocr"]),
                 "components": sum(1 for i in items if i["has_components"]),
             },
             "posts": items,
@@ -610,6 +697,7 @@ def get_peer_content_batch(
                 "ocr_model": (meta.get("ocr_evidence") or {}).get("model"),
                 "metrics": row.get("metrics") or {},
                 "metrics_provenance": row.get("metrics_provenance"),
+                "enrichment": _enrichment_evidence(row),
                 "local_views_ratio": rolling.get(vid, {}).get("views_ratio"),
                 "local_tier": rolling.get(vid, {}).get("tier"),
                 "local_median_views": rolling.get(vid, {}).get("local_median_views"),
@@ -742,6 +830,7 @@ def get_peer_library_brief(account: str) -> dict[str, Any]:
             return {
                 "account": handle,
                 "catalog_size": 0,
+                "coverage": _evidence_coverage([]),
                 "note": f"No synced posts for account '{handle}'. Run the peer ingest first.",
             }
 
@@ -807,6 +896,7 @@ def get_peer_library_brief(account: str) -> dict[str, Any]:
             "top_by_local_ratio": top,
             "bottom_by_local_ratio": bottom,
             "coverage": {
+                **_evidence_coverage(rows),
                 "transcripts": with_transcript,
                 "components": with_components,
                 "comment_analysis": with_comments,

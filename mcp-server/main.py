@@ -10,6 +10,7 @@ Local run:
 from __future__ import annotations
 
 import sys
+import os
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -40,6 +41,7 @@ from tools.get_tiktok_metric_layers import (  # noqa: E402
 from tools.find_ab_tests import find_ab_tests  # noqa: E402
 from tools.record_ab_learning import record_ab_learning  # noqa: E402
 from tools.get_tiktok_strategy_brief import get_tiktok_strategy_brief  # noqa: E402
+from tools.peer_comment_evidence import get_peer_top_comments  # noqa: E402
 from tools.peer_library import (  # noqa: E402
     get_deep_job,
     get_peer_comments,
@@ -446,6 +448,19 @@ def get_peer_comments_tool(account: str, video_ids: list[str]):
     a peer library comments are usually not fetched at all.
     """
     return get_peer_comments(account, video_ids)
+
+
+@mcp.tool()
+def get_peer_top_comments_tool(account: str, video_id: str, limit: int = 15):
+    """Up to 15 most-liked releasable public comments on one verified peer video.
+
+    Supports endobowelsurgeon, drleewarren and robotic.endosurgeon. Fetches at most
+    150 top-level comments on demand, reviews the full sample for privacy, then ranks
+    by observed likes. No usernames, replies or stored archive. Check status and
+    fetched/eligible/returned counts; this sample is not representative sentiment.
+    Failure returns no comment text, including when privacy review is unavailable.
+    """
+    return get_peer_top_comments(account, video_id, limit=limit)
 
 
 @mcp.tool()
@@ -1093,6 +1108,8 @@ async def health(_request):
             "peer_library_surface": "v2",
             "creator_corpus_surface": "v1",
             "account_scoping": "required_fail_closed",
+            "surgeon_evidence_contract": 1,
+            "build_commit": os.getenv("RAILWAY_GIT_COMMIT_SHA", "unknown"),
         }
     )
 

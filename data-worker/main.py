@@ -88,16 +88,19 @@ def _transcribe_observed_docmap_posts(posts: dict[str, str]) -> dict:
     """Transcribe a bounded set of already captured posts, without a stats refresh."""
     have = existing_complete_ids()
     attempted = 0
+    failed = 0
     for post_id, url in posts.items():
         if post_id in have:
             continue
-        transcribe_video(post_id, {"webpage_url": url}, model_size=config.WHISPER_MODEL)
+        result = transcribe_video(post_id, {"webpage_url": url}, model_size=config.WHISPER_MODEL)
+        if result.get("status") not in {"transcribed", "skipped_carousel_or_no_speech"}:
+            failed += 1
         attempted += 1
         if attempted == 8:
             break
     if attempted:
         write_master_transcripts(refresh_metrics=False)
-    return {"attempted": attempted}
+    return {"attempted": attempted, "failed": failed, "status": "failed" if failed else "ok"}
 
 
 _SOCIAL_JOB_LOCK = Lock()
@@ -124,24 +127,30 @@ def _refresh_social_pipeline(*, include_ocr: bool = False, include_peers: bool =
                 # Legacy analysis is intentionally separate from the fresh
                 # snapshot layer. Do not pull another unpersisted count batch.
                 if platform == "tiktok":
+                    stage_failures = []
                     try:
                         run_refresh_comments()
                     except Exception as exc:
+                        stage_failures.append("comments")
                         logger.warning("Optional comment refresh failed: %s", type(exc).__name__)
                     if not config.SKIP_TRANSCRIBE:
                         try:
-                            _transcribe_observed_docmap_posts(observed_docmap_posts)
+                            transcription = _transcribe_observed_docmap_posts(observed_docmap_posts)
+                            if transcription["failed"]:
+                                stage_failures.append("transcription")
                         except Exception as exc:
+                            stage_failures.append("transcription")
                             logger.warning("Optional transcription failed: %s", type(exc).__name__)
+                    if include_ocr:
+                        run_ocr_batch()
                     run_export()
                     run_sync_supabase()
                     run_sync_playbooks_cmd()
-                    if include_ocr:
-                        run_ocr_batch()
                 else:
                     run_instagram_export()
                     run_instagram_sync_supabase()
-                results[platform] = {"status": "ok"}
+                results[platform] = ({"status": "failed", "failed_stages": stage_failures}
+                                     if platform == "tiktok" and stage_failures else {"status": "ok"})
             except Exception as exc:
                 results[platform] = {"status": "failed", "error_type": type(exc).__name__}
         return results
@@ -178,6 +187,42 @@ def _run_public_peer_metrics() -> dict:
         _SOCIAL_JOB_LOCK.release()
 
 
+_SURGEON_JOB_LOCK = Lock()
+
+
+def _run_surgeon_job(kind: str) -> dict:
+    """A separate lock keeps heavy work out of the existing metrics scheduler."""
+    rollout = os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off").strip().lower()
+    if rollout not in {"canary", "full"}:
+        return {"status": "disabled"}
+    video_ids = [v.strip() for v in os.getenv("SURGEON_CANARY_VIDEO_IDS", "").split(",") if v.strip()]
+    if rollout == "canary" and not video_ids:
+        return {"status": "blocked", "reason": "canary_video_ids_required"}
+    if not _SURGEON_JOB_LOCK.acquire(blocking=False):
+        return {"status": "skipped_overlap"}
+    try:
+        from surgeon_pipeline import drain_content, reconcile_inventory, refresh_catalogue_metrics, queue_health
+        client = get_client()
+        if kind == "inventory":
+            return reconcile_inventory(client)
+        if kind == "metrics":
+            if rollout != "full":
+                return {"status": "disabled_during_canary"}
+            return refresh_catalogue_metrics(client)
+        if kind == "verify":
+            from surgeon_live_acceptance import verify_live_acceptance
+            return verify_live_acceptance(client)
+        if kind == "health":
+            health = queue_health(client)
+            if health["status"] != "ok":
+                logger.warning("Surgeon queue requires attention: %s", health)
+            return health
+        return drain_content(client, max_jobs=int(os.getenv("SURGEON_MAX_JOBS_PER_RUN", "6")),
+                             video_ids=video_ids if rollout == "canary" else None)
+    finally:
+        _SURGEON_JOB_LOCK.release()
+
+
 def main() -> None:
     logger.info("marketing_pipeline.bootstrap at %s", _bootstrap_mod.__file__)
     bootstrap = ensure_pipeline_data()
@@ -188,6 +233,16 @@ def main() -> None:
         )
 
     scheduler = BlockingScheduler(timezone="UTC")
+
+    for kind, trigger in (
+        ("inventory", CronTrigger(hour=8, minute=30)),
+        ("drain", CronTrigger(minute="0,30")),
+        ("metrics", CronTrigger(minute=45)),
+        ("verify", CronTrigger(hour=10, minute=15)),
+        ("health", CronTrigger(minute=20)),
+    ):
+        scheduler.add_job(_safe(f"surgeon_{kind}", lambda k=kind: _run_surgeon_job(k)),
+                          trigger, id=f"surgeon_{kind}", replace_existing=True, max_instances=1)
 
     if not config.SKIP_CONTENT_TRACKER:
         scheduler.add_job(
@@ -312,6 +367,23 @@ def main() -> None:
     signal.signal(signal.SIGTERM, shutdown)
 
     logger.info("Data worker ready")
+
+    from importlib.metadata import distribution
+    import json
+    package = distribution("marketing-pipeline")
+    source = json.loads(package.read_text("direct_url.json") or "{}")
+    installed_commit = (source.get("vcs_info") or {}).get("commit_id", "local")
+    logger.info("Surgeon rollout=%s marketing_pipeline_commit=%s evidence_version=1",
+                os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off"),
+                installed_commit)
+    if os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off").strip().lower() in {"canary", "full"}:
+        import re
+        expected = re.search(r"IntelligenceOS\.git@([0-9a-f]{40})", (ROOT / "requirements.txt").read_text())
+        if not expected or installed_commit != expected.group(1):
+            raise RuntimeError("Surgeon enrichment requires the tested immutable marketing package")
+    if os.getenv("RUN_SURGEON_ON_START", "").lower() in {"1", "true", "yes"}:
+        for kind in ("inventory", "drain", "verify"):
+            _safe(f"surgeon_{kind}_on_start", lambda k=kind: _run_surgeon_job(k))()
 
     if os.getenv("RUN_ON_START", "").lower() in {"1", "true", "yes"}:
         logger.info("RUN_ON_START enabled — running social pipeline once now")
