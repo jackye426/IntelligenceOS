@@ -11,14 +11,14 @@ catalogue-wide completion is open.
 
 | Release evidence | Observed result |
 | --- | --- |
-| Application / MCP source | `a4b9f67d066688d410951638ac714a8201722974` |
+| Application / MCP source | `1f4649195ed990027529354841120b06e91014ad` |
 | Installed immutable marketing package | `81a05b2b0b9900be621d98c97e912f7b0e9eb7fc` |
 | Evidence / inventory version | `1`; migrations 018 and 019 applied |
 | Authenticated canary acceptance | All three accounts passed through live MCP at **23:18:32 UTC** |
 | Full rollout configuration | Accepted at **23:22:59 UTC**; `SURGEON_ENRICHMENT_ROLLOUT=full`, 24 jobs per run |
 | Initial full worker deployment | `d8ae7d24-a199-4ecd-8d9f-8eff9f757ca4`, terminal `SUCCESS` at **23:24:03 UTC** |
-| Final worker / MCP deployment | `e302203f-2aad-4143-a12f-d5ef0f2470ca` / `31fd52c1-2b64-435c-9ec7-ce160ca7d6e3`, both terminal `SUCCESS` at **23:30:05 UTC** |
-| Runtime confirmation | `surgeon_runtime_preflight` succeeded at **23:30:27 UTC**, reporting full rollout and the application/package commits above; live MCP health reports the same application commit |
+| Final worker / MCP deployment | `4e1203e6-1c56-48e7-acc9-50e75e972e30` / `baac86d7-3ac2-4bce-93fe-8466e17870fe`, terminal `SUCCESS` at **23:44:17 / 23:43:36 UTC** |
+| Runtime confirmation | `surgeon_runtime_preflight` succeeded at **23:44:43 UTC**, reporting full rollout and the application/package commits above; live MCP health reports the same application commit |
 | Reconciled known inventory | **446 posts:** Simon 11, Lee 382, robotic surgeon 53; all three inventory runs reported complete current public listings |
 
 A production queue snapshot at approximately **23:26 UTC** showed completed layer jobs
@@ -33,7 +33,9 @@ The first full startup drain finished at **23:27:15 UTC**: **24 attempted, 23 co
 1 failed**. Lee video `7692816388234202398` failed component extraction with
 `invalid_components_response` on attempt 1 and was queued to retry at **23:32:10 UTC**.
 Its successful raw layers remain preserved. The backlog still requires a successful
-retry and completion of the remaining work.
+retry and completion of the remaining work. The first failed component job subsequently
+completed on attempt 3 at **23:45:14 UTC**; the second completed on attempt 2 at
+**23:45:51 UTC**, with raw content preserved.
 
 An independent SQL check joined both public metric snapshot views by platform,
 account, owner scope and video ID: **442 of 446** known posts had a public snapshot
@@ -105,6 +107,31 @@ was 127.46 seconds; original text, previous segments and coarse model bounds are
 Component extraction requests JSON and an 8,000-token budget, rejecting incomplete output.
 `SURGEON_ACCEPTANCE_VIDEO_IDS` pins the three live verification targets, including the
 larger Lee comment sample, so later enrichment cannot silently substitute another clip.
+
+The initial inventory's 92 unattempted priority-100 jobs across 23 posts were reassigned
+to backfill priority 50 in `surgeon_initial_backfill_priority`. Existing leases, retries
+and successful content were preserved. Later discoveries retain priority 100, so the
+initial catalogue cannot delay genuinely new posts behind the same priority tier.
+
+Production confirmed the word-aligned robotic-surgeon recovery at **23:45:38 UTC**:
+all 1,783 transcript characters and 24 segments were persisted, with final bounds
+124.12–127.46 seconds, original 124.06–129.46 model bounds and the word-alignment marker.
+The OCR job interrupted by deployment, Simon `7707965778699570454`, was reclaimed after
+lease expiry and completed at **23:45:44 UTC** with lease generation 2. These are actual
+production retry/restart observations, in addition to the database integration tests.
+
+Final authenticated acceptance on the deployed `1f46491` build passed for all three
+accounts at **23:48:33 UTC**. Pinned targets returned Simon **1/2**, Lee **15/52**
+(`7692362968847191327`) and robotic surgeon **13/45** reviewed comments (returned/fetched).
+Each review succeeded on its first attempt in that run. The exact stored caption,
+timed transcript, OCR, components and fresh public metric packets matched live MCP.
+Owned timing readback also passed again at **23:48:02 UTC**.
+
+The final startup drain attempted 24 layer jobs and completed 23 at **23:48:00 UTC**.
+One additional robotic-surgeon transcript, `7600510473791950102`, remains on bounded
+retry because the aligned words do not match the original segment text. That unresolved
+case is retained as `word_alignment_text_mismatch`; no substitute words or timestamps
+were published. Full backfill and its source-review acceptance remain open.
 
 Still required before completion:
 

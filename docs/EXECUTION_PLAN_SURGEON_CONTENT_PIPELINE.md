@@ -53,8 +53,9 @@ three accounts, while leaving catalogue-wide completion open.
 The first full startup batch finished at **23:27:15 UTC** with **24 attempted layer
 jobs, 23 completed and one failed attempt**. Component extraction for Lee video
 `7692816388234202398` returned `invalid_components_response` on attempt 1, with retry
-scheduled for **23:32:10 UTC**. Its successful raw layers remain preserved. This failure
-is unresolved until a successful retry.
+scheduled for **23:32:10 UTC**. Its successful raw layers remain preserved. The retry
+completed on attempt 3 at **23:45:14 UTC** after the output-budget/JSON correction;
+catalogue-wide completion remains open.
 
 Authenticated live acceptance passed for all three accounts again at **23:27:38 UTC**.
 It read Simon's newly enriched existing catalogue video `7711429459957632278`, including
@@ -81,6 +82,13 @@ segment arrays exceed the legacy stored duration, and one post has no stored dur
 These artifact-derived timings have not been realigned against source media; provenance
 and manual alignment review remain open, as does the rest of DocMap's backlog. This
 legacy limitation is separate from the freshly validated surgeon canary timings.
+
+The final deployed worker/MCP build `1f4649195ed990027529354841120b06e91014ad` passed
+authenticated acceptance for all three surgeons at **23:48:33 UTC**, including the
+52-comment Lee sample (15 returned after review). Production also confirmed the narrow
+word-alignment recovery and a reclaimed deployment-interrupted job with lease generation
+2. One separate transcript remains on bounded retry for a word/text alignment mismatch;
+full catalogue enrichment and the 48-hour/new-video observation gates remain open.
 
 ## Required evidence contract
 
