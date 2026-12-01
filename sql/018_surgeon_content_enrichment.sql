@@ -37,7 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_surgeon_content_enrichment_account
 
 ALTER TABLE public.surgeon_content_enrichment_jobs ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.surgeon_content_enrichment_jobs FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.surgeon_content_enrichment_jobs TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.surgeon_content_enrichment_jobs TO service_role;
 
 -- Once a queue-owned evidence contract exists, an older/manual full-export
 -- writer may still refresh metrics and unrelated metadata but cannot replace
