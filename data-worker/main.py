@@ -381,6 +381,12 @@ def main() -> None:
         expected = re.search(r"IntelligenceOS\.git@([0-9a-f]{40})", (ROOT / "requirements.txt").read_text())
         if not expected or installed_commit != expected.group(1):
             raise RuntimeError("Surgeon enrichment requires the tested immutable marketing package")
+        from surgeon_pipeline import _record_run
+        _record_run(get_client(), "surgeon_runtime_preflight", {
+            "application_commit": os.getenv("RAILWAY_GIT_COMMIT_SHA", "unknown"),
+            "marketing_pipeline_commit": installed_commit, "evidence_version": 1,
+            "rollout": os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off"),
+        }, status="success")
     if os.getenv("RUN_SURGEON_ON_START", "").lower() in {"1", "true", "yes"}:
         for kind in ("inventory", "drain", "verify"):
             _safe(f"surgeon_{kind}_on_start", lambda k=kind: _run_surgeon_job(k))()
