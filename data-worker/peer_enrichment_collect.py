@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from social_metrics import tiktok_uploader_handle
 
 ACCOUNTS = frozenset({"endobowelsurgeon", "drleewarren", "robotic.endosurgeon"})
 LAYERS = frozenset({"caption", "transcript", "ocr", "components"})
@@ -80,7 +81,7 @@ def _yt_args() -> list[str]:
 
 def _metadata(handle: str, video_id: str, url: str) -> dict:
     payload = _json(_run([*_yt_args(), "--dump-single-json", "--skip-download", url], timeout=60))
-    uploader = str(payload.get("uploader_id") or "").lower().lstrip("@")
+    uploader = tiktok_uploader_handle(payload)
     if (str(payload.get("id") or "") != video_id or payload.get("webpage_url") != url
             or uploader != handle):
         raise EnrichmentError("provider_identity_mismatch")

@@ -18,7 +18,7 @@ import time
 import uuid
 from tempfile import TemporaryDirectory
 
-from social_metrics import observations, owner_scope_for, write_snapshot
+from social_metrics import observations, owner_scope_for, write_snapshot, tiktok_uploader_handle
 
 ACCOUNTS = ("endobowelsurgeon", "drleewarren", "robotic.endosurgeon")
 ROOT = Path(__file__).resolve().parent
@@ -97,7 +97,7 @@ def fetch_catalogue(handle):
     entries = payload.get("entries")
     if not isinstance(entries, list) or not entries:
         raise ValueError("empty or incomplete provider listing")
-    uploader = str(payload.get("uploader_id") or payload.get("uploader") or "").lower().lstrip("@")
+    uploader = tiktok_uploader_handle(payload)
     if uploader and uploader != handle:
         raise ValueError("provider owner mismatch")
     for entry in entries:
@@ -305,7 +305,7 @@ def refresh_catalogue_metrics(client, *, max_posts=60, deadline_seconds=600, fet
         result["attempted_ids"].append(f"{handle}:{video_id}")
         try:
             payload = fetcher(handle, video_id)
-            uploader = str(payload.get("uploader_id") or payload.get("uploader") or "").lower().lstrip("@")
+            uploader = tiktok_uploader_handle(payload)
             if uploader and uploader != handle:
                 raise ValueError("metric owner mismatch")
             if str(payload.get("id")) != video_id or payload.get("webpage_url") != _canonical(handle, video_id):

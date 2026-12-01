@@ -4,6 +4,10 @@ from unittest.mock import patch
 import social_metrics as job
 
 class WorkerTests(unittest.TestCase):
+    def test_numeric_author_id_does_not_override_observed_username(self):
+        self.assertEqual(job.tiktok_uploader_handle({"uploader_id":"7668278147507307552","uploader":"endobowelsurgeon"}),"endobowelsurgeon")
+        self.assertIsNone(job.tiktok_uploader_handle({"uploader_id":"7668278147507307552"}))
+        self.assertEqual(job.tiktok_uploader_handle({"uploader_id":"@drleewarren"}),"drleewarren")
     def setUp(self):
         self.events = []
         self.rows = {

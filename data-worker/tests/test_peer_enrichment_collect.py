@@ -67,6 +67,17 @@ def test_no_caption_is_a_valid_negative(monkeypatch, post):
     assert result["fields"]["caption"] == ""
 
 
+def test_real_provider_numeric_author_id_is_not_the_username(monkeypatch, post):
+    payload = {"id": post["platform_post_id"], "uploader_id": "7668278147507307552",
+               "uploader": "endobowelsurgeon", "webpage_url": post["post_url"],
+               "description": "Observed creator caption"}
+    monkeypatch.setattr(collector, "_run", lambda *_args, **_kw: json.dumps(payload).encode())
+    assert collector._metadata("endobowelsurgeon", post["platform_post_id"], post["post_url"]) == payload
+    payload["uploader"] = "docmap"
+    with pytest.raises(collector.EnrichmentError, match="provider_identity_mismatch"):
+        collector._metadata("endobowelsurgeon", post["platform_post_id"], post["post_url"])
+
+
 @pytest.mark.parametrize("payload", [{}, {"description": None}, {"description": 123}])
 def test_missing_caption_is_not_confirmed_absence(monkeypatch, post, payload):
     monkeypatch.setattr(collector, "_metadata", lambda *_: payload)
