@@ -1,6 +1,92 @@
 # Surgeon content pipeline rollout
 
-The worker enriches `endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon` through a backend-only Postgres queue. Apply `sql/018_surgeon_content_enrichment.sql` and `sql/019_surgeon_photo_slide_evidence.sql` before enabling the full backlog. Public metrics remain in the existing snapshot tables. Comments are fetched and reviewed through `get_peer_top_comments_tool`, without a raw-comment archive.
+The worker enriches `endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon` through a backend-only Postgres queue. Apply migrations 018, 019 and 020 before enabling the full backlog. Public metrics remain in the existing snapshot tables. Comments are fetched and reviewed through `get_peer_top_comments_tool`, without a raw-comment archive.
+
+## Exhausted backlog repair — 2 December 2026 (UTC)
+
+**Status: 441 of 442 accessible known posts have complete content evidence.** Four
+additional Lee posts are verified deleted/restricted and remain in the inventory.
+One Lee soundtrack still needs a listening review; catalogue completion is not certified.
+
+| Account | Accessible content complete | Verified unavailable | Known inventory |
+| --- | ---: | ---: | ---: |
+| `endobowelsurgeon` | 11 / 11 | 0 | 11 |
+| `drleewarren` | 377 / 378 | 4 | 382 |
+| `robotic.endosurgeon` | 53 / 53 | 0 | 53 |
+
+Independent SQL validates stored raw evidence and layer states, rather than counting
+four completed jobs as an accessible post. All **442 accessible posts have public
+metric snapshots within 48 hours**; the four unavailable Lee posts have no public
+snapshot and are not assigned zero counters. The queue has **1,782 completed layers,
+one transcript on retry and its one dependent component pending**, with no processing
+or exhausted jobs at the final check.
+
+| Live component | Source / deployment |
+| --- | --- |
+| Worker processor 2 | `81b76734ee017bd12fb325da1ea67ddd2d57bf9a`; `3330f436-43e4-447a-af2a-4eb4b6225615`, `SUCCESS` at **08:38:31 UTC** |
+| MCP | `e6c0b87d283bc09f72ac526e0c33da1ae21a2779`; `354d36e0-d092-4e53-b0fa-4b94fcaadf1b`, `SUCCESS` at **08:24:29 UTC** |
+| Immutable marketing package | `81a05b2b0b9900be621d98c97e912f7b0e9eb7fc` |
+
+The **08:38:47 UTC** runtime preflight confirms full rollout, two independent
+enrichment lanes, 24 jobs per lane and the five-minute cadence. The existing single
+worker replica now runs in **US East**, retaining its four-vCPU/four-GB cap. The prior
+European instance was removed before retries were resumed. TikTok returned `10231`
+for a public Lee video from the European worker while the US source check returned
+the matching public item. The US worker subsequently completed all four content layers
+for that video. Migration 020 is applied with backend-only completion/recovery RPCs.
+
+The baseline held 1,623 completed layers, 87 exhausted failures and 74 dependent
+components. The failures included 52 word-alignment errors, 13 rejected speech
+decodes, two timing errors, two oversized-media failures and 18 provider errors.
+Processor 2 validates a fresh word-timestamped transcript against its own words,
+uses verified source audio, independently decodes/counts complete PCM before VAD,
+and preserves honest failure or absence outcomes. Source parsing has one bounded
+locale retry with the same identity checks. Media selection uses source-advertised
+TikTok playback fallbacks after failing CDN addresses and verified original AudioInfo
+after a native audio download failure. It retains full resolution, the size bound,
+source identity and complete decode checks. Region errors are not deletion evidence.
+
+Exactly 87 captured failures were revision-guarded and requeued at **07:58:32 UTC**,
+with prior attempts preserved. Audit `surgeon_backfill_repair` records the snapshot
+and selected-manifest hashes, fix commit and protected evidence digests. No completed
+job was reset. Three unavailable posts were completed through normal scoped claim,
+lease and completion RPCs using independently captured strict `10204` public-page
+proofs (audit `surgeon_verified_unavailable_repair`). The final deleted post retried
+through the US worker after a revision-guarded scheduling adjustment of only its
+three inactive raw jobs; attempts and prior errors were preserved. Audit
+`surgeon_retry_schedule_repair` records that adjustment, which local PostgreSQL tests
+also checked for stale replay, fencing and evidence preservation. The worker recorded
+all four layers unavailable at **08:45:32 UTC**.
+
+Validation: **471 worker tests** with PostgreSQL integration, **199 MCP tests** and
+**three SQL permission checks** passed. The deployed worker commit's Python and SQL
+GitHub workflows passed. Authenticated **ten-video repair readback passed at
+08:41:21 UTC**, including the nine-minute Lee video (10,223 transcript characters,
+136 timed segments), the recovered public video (1,419 characters, 18 segments), all
+seven robotic-surgeon slides, verified speech absences and unavailable-source evidence.
+The protected 1,623-layer digest remains `7425216a2ab5def8fe1e5602f5b3fd6c`; the fresh
+DocMap repair baseline remains `d954210a29ea1f09a2b970ea63a317e1`.
+
+Fresh ordinary live acceptance also passed at **08:41:21 UTC**, checking exact raw
+content readback, fresh public metrics and original comment strings/likes/source URLs
+for all three accounts. Returned / fetched comments were Simon **1 / 2**, Lee
+**15 / 52**, and the robotic surgeon **13 / 45**. This repeated the three-account pass
+at **08:28:37 UTC**. Model-counted redaction offsets were replaced by exact quoted
+substrings located deterministically. A valid redaction leaving no meaningful text
+omits that comment; malformed or inexact reviews still fail closed.
+
+The one unresolved post is Lee `7529183101080161566`, a single image with the
+“M83 Solitude” soundtrack. Verified complete PCM is 28.3037 seconds; VAD retains only
+0.72 seconds. Multiple decodes return no reliable words or conflicting low-confidence
+tokens. No transcript or speech absence was asserted. Audit
+`surgeon_audio_review_required` records the diagnostic counts; the listening question
+is pending. This leaves **86 of the original 87 failed raw jobs resolved**, with
+73 of 74 dependent components complete. The 48-hour observation, new-post gates and
+legacy DocMap timing/source review remain open.
+
+Comments still use the separate on-demand tool: at most 150 top-level comments
+fetched per selected video, full-sample review, and at most 15 returned. This repair
+does not create an account-wide or exhaustive comment archive.
 
 ## Production release record — 1 December 2026
 

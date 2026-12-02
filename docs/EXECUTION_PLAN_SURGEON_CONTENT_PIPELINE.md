@@ -96,7 +96,22 @@ The repair baseline was captured at **07:38:23 UTC**: **1,623 completed layer jo
 87 exhausted jobs and 74 pending component jobs**, with no processing or retry jobs.
 Every exhausted job had reached five attempts. All 74 pending components depend on
 at least one failed raw-content layer; adding workers cannot unblock them.
-**Repair validation is under way; the production jobs have not been requeued.**
+The repaired collectors and MCP reader were deployed at commit
+`5e284bf546692a00c85b0321d90760ce8849dada`; the exact **87 failed jobs were requeued
+at 07:58:32 UTC**. Their previous attempts remain in `recovery_history`. The 74
+dependent component jobs resume through normal claiming. The final worker is
+`81b76734ee017bd12fb325da1ea67ddd2d57bf9a` in US East with the same two lanes and
+five-minute schedule; MCP is `e6c0b87d283bc09f72ac526e0c33da1ae21a2779`.
+
+Final independent evidence accounting is **441 / 442 accessible posts complete**:
+Simon 11 / 11, Lee 377 / 378 and the robotic surgeon 53 / 53, plus four verified
+unavailable Lee posts retained in the 446-post inventory. All 442 accessible posts
+have fresh public metric snapshots. **86 / 87** originally failed raw jobs and
+**73 / 74** blocked components have completed; the remaining Lee soundtrack needs
+listening review. The ten-video repair readback and three-account raw-comment/live
+evidence checks passed at **08:41:21 UTC**. No complete-catalogue claim is made while
+that audio review remains open. See the release record for source/region fixes,
+deployed identities, exact preservation checks and current acceptance limits.
 
 | Account | Complete accessible posts | Posts requiring repair | Exhausted layers | Blocked components |
 | --- | ---: | ---: | ---: | ---: |
