@@ -39,11 +39,14 @@ def test_rank_full_thirty_after_review_and_narrow_redaction(monkeypatch, scoped)
     original = deepcopy(rows)
     monkeypatch.setattr(pc, '_collect', lambda video, deadline: sample(rows))
     def judge(comments, timeout):
-        assert len(comments) == 30
+        assert len(comments) <= 25
         assert 0 < timeout <= 30
         verdict = allow_all(comments, timeout)
-        verdict['decisions'][19]['action'] = 'reject'
-        verdict['decisions'][29].update(action='redact', spans=[{'start': 7, 'end': 13}])
+        for i, comment in enumerate(comments):
+            if comment['text'] == rows[19]['text']:
+                verdict['decisions'][i]['action'] = 'reject'
+            elif comment['text'] == rows[29]['text']:
+                verdict['decisions'][i].update(action='redact', spans=[{'start': 7, 'end': 13}])
         return verdict
     monkeypatch.setattr(pc, '_judge', judge)
     result = pc.get_peer_top_comments('@EndoBowelSurgeon', VIDEO)
@@ -271,23 +274,30 @@ def test_review_validation_failure_reports_safe_type_without_raw_comment(monkeyp
     assert result['failure_http_status'] is None and 'private text' not in str(result)
 
 
-def test_schema_retry_reviews_entire_52_comment_sample_before_ranking(monkeypatch, scoped):
+def test_schema_retry_reviews_failed_chunk_and_preserves_entire_52_sample(monkeypatch, scoped):
     rows=[{'text':f'General content comment {i}','likes':i,'created_at':None} for i in range(52)]
     monkeypatch.setattr(pc,'_collect',lambda *_:sample(rows))
     calls=[]
     def judge(comments,timeout,correction_reason=None):
         calls.append((deepcopy(comments),timeout,correction_reason))
-        if len(calls)==1:
-            return {'decisions':[{'id':i,'action':'allow','spans':[]} for i in range(51)]}
+        if comments[0]['text'] == rows[0]['text'] and correction_reason is None:
+            return {'decisions':[{'id':i,'action':'allow','spans':[]} for i in range(len(comments)-1)]}
         return allow_all(comments,timeout)
     monkeypatch.setattr(pc,'_judge',judge)
     result=pc.get_peer_top_comments(ACCOUNT,VIDEO)
     assert result['status']=='ok' and result['review_attempts']==2
     assert result['fetched_count']==result['eligible_count']==52
     assert result['returned_count']==15 and result['comments'][0]['likes']==51
-    assert len(calls)==2 and calls[0][0]==calls[1][0]==rows
-    assert calls[0][2] is None and calls[1][2]=='review_decisions_incomplete'
-    assert 0<calls[1][1]<=calls[0][1]<=30
+    initial = [call for call in calls if call[2] is None]
+    retry = [call for call in calls if call[2] is not None]
+    assert len(calls)==4 and len(initial)==3 and len(retry)==1
+    assert sorted(row['text'] for call in initial for row in call[0]) == sorted(row['text'] for row in rows)
+    original = next(call for call in initial if call[0][0]['text'] == rows[0]['text'])
+    assert retry[0][0] == original[0] == rows[:25]
+    assert retry[0][2]=='review_decisions_incomplete'
+    assert 0<retry[0][1]<=original[1]<=30
+    assert result['review_chunks']==3 and result['review_requests']==4
+    assert result['first_review_failure_reason']=='review_decisions_incomplete'
 
 
 def test_repeated_offset_failures_return_no_comments_and_controlled_reason(monkeypatch, scoped):

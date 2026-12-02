@@ -197,6 +197,46 @@ use and failure rates before estimating completion. Catalogue-wide content compl
 sustained metric freshness, new-post proof, manual source review and the 48-hour
 observation period remain open.
 
+## Original comments for model analysis — 2 December 2026 (UTC)
+
+The registered tool is `get_peer_top_comments_tool(account, video_id, limit=15)`.
+It returns individual original comment wording in `comments[].text`, with likes,
+creation time when observed, redaction flag and source-video URL. It supports
+`endobowelsurgeon`, `drleewarren` and `robotic.endosurgeon`. Comments are fetched on
+demand for a selected video; `get_peer_content_batch_tool` does not include them.
+The older `get_peer_comments_tool` returns historical summaries only.
+
+MCP commit `ec10f3920ac827534b4edf476f386b5839c38c92`, deployed in
+`f118782d-d925-4b62-853b-f9bcc7c145b4` at **07:08:17 UTC**, makes that routing explicit
+in both tool descriptions and server instructions. Audience-comment analysis must
+use the original-comment tool rather than substitute historical summaries. All
+150 MCP tests passed, including actual registry/schema guidance checks.
+
+Allowed wording is preserved except narrow identifying-detail redactions. Private
+health disclosures are excluded. The tool reviews the entire fetched sample before
+ranking up to 15 eligible comments; it does not generate sentiment or theme summaries.
+No usernames, replies or bulk raw-comment archive are returned or retained. Fetch or
+review failures return no comment text and an explicit failure status.
+
+A fresh check at **07:10:59 UTC** returned original text for Simon and the robotic
+surgeon, but the Lee 52-comment sample exhausted the review deadline and returned no
+text. The follow-up collector reviews chunks of at most 25 comments concurrently,
+with at most three judge requests across the MCP process. All chunks and their
+controlled retries share the original 30-second review deadline and 90-second total
+request budget. Every chunk must validate before any text is released; likes ranking
+then uses the whole sample and original source order. The 60,000-character sample
+budget and all privacy rules remain in force. All 162 MCP tests passed, including
+52/150-comment coverage, global concurrency bounds, deadline and fail-closed cases.
+
+Separate from comment availability, the content backfill is blocked as of **07:05 UTC**:
+372/446 posts have all four stored content layers complete (Simon 11/11, Lee 318/382,
+robotic surgeon 43/53). There are 87 exhausted layer jobs and 74 unattempted component
+jobs whose raw dependencies failed, with no runnable work. Of the exhausted failures,
+52 concern word alignment, 13 speech-quality rejection, two transcript timing, two
+media size and 18 provider failures across six videos. Four source restrictions were
+already verified; the other two provider cases require classification. These need
+cause-specific repair and targeted requeueing; additional workers alone cannot close them.
+
 ## Deployment order
 
 1. Apply the additive migration and verify backend-only grants and RLS.

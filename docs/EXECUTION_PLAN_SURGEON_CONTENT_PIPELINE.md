@@ -1,6 +1,6 @@
 # Surgeon TikTok Content Pipeline Implementation Plan
 
-**Status:** All three authenticated live MCP canaries passed. Full backfill is enabled; catalogue-wide completion and production observation remain open.
+**Status:** All three authenticated live MCP canaries passed. The enabled backfill is currently blocked by 87 exhausted layer jobs and 74 dependent component jobs (2 December, 07:05 UTC); catalogue-wide completion and production observation remain open.
 **Date:** 1 December 2026.
 **Accounts:** Simon `@endobowelsurgeon`, Lee Warren `@drleewarren`, and `@robotic.endosurgeon`.
 
