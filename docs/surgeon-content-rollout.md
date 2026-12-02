@@ -228,6 +228,21 @@ then uses the whole sample and original source order. The 60,000-character sampl
 budget and all privacy rules remain in force. All 162 MCP tests passed, including
 52/150-comment coverage, global concurrency bounds, deadline and fail-closed cases.
 
+That follow-up is live on MCP commit `4c5e1b8b36eb686f9c52b15435d1ac9b1c21cb29`,
+deployment `83da241a-1148-47b6-8a98-dcf9bbfc47ac`, terminal `SUCCESS` at **07:21:29 UTC**.
+Authenticated live calls passed at **07:23:42 UTC**, validating nonempty individual
+text, likes and matching source URLs for every returned item:
+
+| Account | Verified video | Returned / fetched comments |
+| --- | --- | ---: |
+| `endobowelsurgeon` | `7714027087039909142` | 1 / 2 |
+| `drleewarren` | `7692362968847191327` | 15 / 52 |
+| `robotic.endosurgeon` | `7595185714363485462` | 15 / 45 |
+
+All three reviews succeeded without correction retries in that run. This proves
+original comment text is delivered through the live MCP for each account, rather
+than merely confirming a tool name, a summary or a successful zero-comment response.
+
 Separate from comment availability, the content backfill is blocked as of **07:05 UTC**:
 372/446 posts have all four stored content layers complete (Simon 11/11, Lee 318/382,
 robotic surgeon 43/53). There are 87 exhausted layer jobs and 74 unattempted component
