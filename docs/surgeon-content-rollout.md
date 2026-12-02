@@ -143,11 +143,27 @@ Still required before completion:
 - Manually compare three varied source clips per surgeon, and verify restored DocMap
   timing alignment/provenance separately.
 
-## Acceleration — 2 December 2026
+## Acceleration — 2 December 2026 (UTC)
 
-**Status:** Authorised configuration; deployment and production proof are pending.
-The existing full backfill continues under the last verified release above until the
-accelerated worker reaches terminal success and runtime readback confirms its settings.
+**Status:** Deployed and processing with two workers on the five-minute configuration.
+Worker application `3c3c525a676809b63270d62848931a4d13bf2abd` reached terminal `SUCCESS`
+in deployment `65fc1d6d-2b97-4930-9fd2-925e685e0847` at **01:09:22 UTC**. MCP and the
+immutable marketing package remain on the compatible versions recorded above.
+
+Runtime preflight at **01:09:46 UTC** confirmed two workers, a five-minute drain interval
+and 24 jobs per worker. Overlapping leases with two distinct owners were observed in
+production. The first parallel batch finished at **01:13:13 UTC**: 48 attempted,
+47 completed, one content-quality failure queued for retry, and zero worker failures.
+Its lanes attempted 24 jobs each, completing 23 and 24 respectively. Elapsed batch
+time was **201.857 seconds**. Independent SQL then counted 175 completed layer jobs,
+1,607 pending and two retries, with no exhausted jobs. The service limit is 4 vCPU / 4 GB.
+All 286 worker tests, including real PostgreSQL parallel drains, passed; Python CI is green.
+
+The first normal five-minute scheduled pool claimed work at **01:15:00.922 UTC**,
+after the startup pool had finished. Two new owners held simultaneous leases at
+01:15:08, confirming both the cron trigger and the bounded pool without overlap.
+At that release snapshot, all 11 Simon posts had completed their four content layers;
+Lee had 16/382 complete and the robotic surgeon 15/53. Full catalogue sign-off remains open.
 
 Four measured 24-attempt drains took approximately 3–5 minutes. Their mean drain span
 was 3.4 minutes, leaving about 89% of the previous 30-minute interval outside a drain.
@@ -158,7 +174,7 @@ scheduler, with a pool of two enrichment workers inside that process. Each worke
 uses its own database client and claim owner. Atomic database claims and lease-generation
 checks continue to fence writes and prevent duplicate ownership.
 
-| Setting | Authorised target |
+| Setting | Deployed value |
 | --- | --- |
 | `SURGEON_WORKERS` | `2` |
 | `SURGEON_MAX_JOBS_PER_RUN` | `24` **per worker**, up to 48 layer jobs per batch |
@@ -199,7 +215,7 @@ The immutable marketing package pins faster-whisper 1.2.1 with PyAV 18.1.1. PyAV
 
 ## Scheduled jobs
 
-The scheduler explicitly uses UTC. Inventory runs at 08:30 UTC daily; full-inventory metrics run at minute 45 hourly; authenticated live checks run at 10:15 UTC daily. The last verified release drains every 30 minutes. The authorised acceleration changes the drain to `*/5` with two workers, scheduler coalescing and `max_instances=1`; deployment and runtime proof remain pending as recorded above. A dedicated drain lock and separate control lock keep enrichment from holding the inventory/metrics/verification/health lock. Every outcome is persisted in `data_ingestion_runs`.
+The scheduler explicitly uses UTC. Inventory runs at 08:30 UTC daily; full-inventory metrics run at minute 45 hourly; authenticated live checks run at 10:15 UTC daily. The drain runs on `*/5` with two workers, scheduler coalescing and `max_instances=1`. A dedicated drain lock and separate control lock keep enrichment from holding the inventory/metrics/verification/health lock. Every outcome is persisted in `data_ingestion_runs`.
 
 From the worker environment, the equivalent operator commands are:
 
