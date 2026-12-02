@@ -151,6 +151,7 @@ def _verify_repair_readback(client, connection, tool_names):
                 if row.get("platform_post_id") in selected:
                     by_id.setdefault(row["platform_post_id"], []).append(row)
         for video_id in selected:
+            readback_stage, readback_layer = "identity", None
             try:
                 matches = by_id.get(video_id) or []
                 if len(matches) != 1:
@@ -170,8 +171,10 @@ def _verify_repair_readback(client, connection, tool_names):
                         "terminal_layers": sum(status in {"present", "not_present", "unavailable"}
                                                for status in statuses.values())}
                     continue
+                readback_stage = "mcp_read"
                 packet = _call(connection, "get_peer_content_batch_tool", {"account": account, "video_ids": [video_id]})
                 posts = packet.get("posts") or []
+                readback_stage = "identity"
                 if packet.get("account") != account or len(posts) != 1:
                     raise RuntimeError("repair MCP identity mismatch")
                 observed = posts[0]
@@ -179,6 +182,7 @@ def _verify_repair_readback(client, connection, tool_names):
                 ocr_hidden = (statuses["ocr"] == "unavailable" and observed.get("ocr_scope") == "photo_slides"
                               and observed.get("ocr_sampling_complete") is False)
                 expected_components = meta.get("components") or None
+                readback_stage = "raw_evidence"
                 if (observed.get("video_id") != video_id or observed.get("post_url") != canonical
                         or observed.get("caption") != row.get("caption")
                         or observed.get("transcript") != row.get("transcript")
@@ -189,11 +193,13 @@ def _verify_repair_readback(client, connection, tool_names):
                     raise RuntimeError("repair raw evidence mismatch")
                 returned_layers = (observed.get("enrichment") or {}).get("layers") or {}
                 for name, status in statuses.items():
+                    readback_stage, readback_layer = "layer_proof", name
                     expected, actual = layers[name], returned_layers.get(name) or {}
                     if actual.get("status") != status or any(
                             actual.get(key) != expected[key] for key in _REPAIR_PROOF_FIELDS if key in expected):
                         raise RuntimeError("repair layer proof mismatch")
                     if status == "unavailable":
+                        readback_stage = "unavailable_provenance"
                         previous = expected.get("previous_success")
                         previous = ({key: previous[key] for key in _REPAIR_PREVIOUS_FIELDS
                                      if key in previous and previous[key] is not None}
@@ -205,7 +211,9 @@ def _verify_repair_readback(client, connection, tool_names):
                     "ocr_result_count": len(observed.get("ocr_results") or []),
                     "caption_chars": len(row.get("caption") or ""), "transcript_chars": len(row.get("transcript") or "")}
             except Exception as exc:
-                outcomes[video_id] = {"status": "failed", **_error_fields(exc)}
+                outcomes[video_id] = {"status": "failed", "stage": readback_stage, **_error_fields(exc)}
+                if readback_layer is not None:
+                    outcomes[video_id]["layer"] = readback_layer
         passed = all(outcomes.get(video_id, {}).get("status") == "passed" for video_id in selected)
         result = {"status": "passed" if passed else "incomplete", "videos": outcomes}
     except Exception as exc:

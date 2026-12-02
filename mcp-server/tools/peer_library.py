@@ -235,6 +235,8 @@ def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
                 value = layer.get(key)
                 if key in {"duration_sec", "source_duration_sec", "vad_speech_seconds"}:
                     valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+                elif key == "processor_version":
+                    valid = (type(value) is int and value > 0) or (isinstance(value, str) and len(value) <= 512)
                 elif key in {"audio_source_verified", "audio_present"}:
                     valid = type(value) is bool
                 else:

@@ -161,6 +161,7 @@ def test_individual_comments_tool_still_reads_when_content_source_is_unavailable
 def test_normal_transcript_layers_expose_verified_audio_and_vad_decode_proof(monkeypatch, status, vad_seconds):
     row = post()
     proof = {'reason': 'no_detected_speech' if status == 'not_present' else 'transcribed',
+             'processor_version': 2,
              'asr_method': 'vad_word_timestamps_v1', 'vad_model': 'silero_vad_v6',
              'vad_speech_seconds': vad_seconds, 'source_duration_sec': 9.5, 'duration_sec': 9.5,
              'audio_source_verified': True, 'audio_source_basis': 'muxed_post_video',

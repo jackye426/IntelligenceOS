@@ -39,10 +39,14 @@ handles, email/phone/address or other identifying information) only with narrow 
 spans when the remaining comment is safe and meaningful; otherwise reject it. Do not
 rewrite, paraphrase, summarize, classify sentiment or add text.
 Return ONLY a JSON object with key decisions, an array of objects with EXACT keys:
-{id: integer, action: \"allow\"|\"reject\"|\"redact\", spans: [{start: integer, end: integer}]}.
-Offsets are zero-based Python Unicode character offsets, end exclusive, in the original
-text. allow/reject MUST have spans: []; redact MUST contain only identifying-detail spans,
-not medical disclosures. Include every id, no duplicates, no other keys. Default reject.
+{id: integer, action: \"allow\"|\"reject\"|\"redact\", spans: [{text: \"EXACT identifying substring\"}]}.
+Copy each identifying substring EXACTLY from the original text, including punctuation,
+Unicode and spacing; do not calculate character offsets. Quote each distinct substring
+once: every exact occurrence will be redacted deterministically. Use at most five narrow
+substrings, each at most 120 characters, and retain meaningful non-identifying text.
+allow/reject MUST have spans: []; redact MUST contain only identifying-detail substrings,
+not medical disclosures. If an exact safe redaction is uncertain, reject the comment.
+Include every id, no duplicates, no other keys. Default reject.
 """
 
 
@@ -52,6 +56,7 @@ REVIEW_RETRY_REASONS = frozenset({
     'review_decisions_incomplete', 'review_decision_invalid', 'review_id_invalid',
     'review_action_invalid', 'review_redaction_spans_invalid', 'review_redaction_span_invalid',
     'review_redaction_offset_invalid', 'review_redaction_not_narrow', 'review_redaction_overlap',
+    'review_redaction_quote_invalid',
     'review_redaction_removes_comment', 'review_redaction_empty_content',
     'review_unexpected_redactions',
 })
@@ -194,7 +199,8 @@ def _judge(comments: list[dict[str, Any]], timeout: float, correction_reason: st
         system += (f'\nA prior response failed validation: {correction_reason}. '
                    'Review the ENTIRE input sample again. Include every input id exactly once, '
                    'and include action and spans on every decision. Return no explanations. '
-                   'When offset accuracy is uncertain, reject that comment instead of redacting.')
+                   'For redaction, copy exact identifying substrings in spans [{"text":"..."}]. '
+                   'Do not calculate offsets. If exact safe quoting is uncertain, reject the comment.')
     # Separate bounded client: the general client can retry and is not suitable here.
     with OpenAI(api_key=key, base_url='https://openrouter.ai/api/v1',
                 timeout=timeout, max_retries=0) as client:
@@ -237,15 +243,36 @@ def _release(comments: list[dict[str, Any]], review: dict[str, Any]) -> list[dic
             if not 1 <= len(spans) <= 5:
                 raise ReviewValidationError('review_redaction_spans_invalid')
             ordered = []
+            quoted = set()
             for span in spans:
-                if not isinstance(span, dict) or set(span) != {'start', 'end'}:
+                if not isinstance(span, dict):
                     raise ReviewValidationError('review_redaction_span_invalid')
-                start, end = span['start'], span['end']
-                if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
-                    raise ReviewValidationError('review_redaction_offset_invalid')
-                if end - start > 120:
-                    raise ReviewValidationError('review_redaction_not_narrow')
-                ordered.append((start, end))
+                if set(span) == {'text'}:
+                    literal = span['text']
+                    if not isinstance(literal, str) or not literal.strip():
+                        raise ReviewValidationError('review_redaction_quote_invalid')
+                    if len(literal) > 120:
+                        raise ReviewValidationError('review_redaction_not_narrow')
+                    if literal in quoted:
+                        continue
+                    quoted.add(literal)
+                    matches = list(re.finditer(re.escape(literal), original))
+                    if not matches:
+                        raise ReviewValidationError('review_redaction_quote_invalid')
+                    ordered.extend(match.span() for match in matches)
+                elif set(span) == {'start', 'end'}:
+                    # Older validated reviews remain readable; new requests use
+                    # exact quotes so models never need Unicode offset arithmetic.
+                    start, end = span['start'], span['end']
+                    if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+                        raise ReviewValidationError('review_redaction_offset_invalid')
+                    if end - start > 120:
+                        raise ReviewValidationError('review_redaction_not_narrow')
+                    ordered.append((start, end))
+                else:
+                    raise ReviewValidationError('review_redaction_span_invalid')
+                if len(ordered) > 5:
+                    raise ReviewValidationError('review_redaction_spans_invalid')
             ordered.sort()
             if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
                 raise ReviewValidationError('review_redaction_overlap')

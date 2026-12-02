@@ -16,6 +16,7 @@ def repair_rows():
         for layer in row['metadata']['enrichment']['layers'].values():
             layer.update(source='public_media', processed_at='2026-12-02T10:00:00Z')
         row['metadata']['enrichment']['layers']['transcript'].update(
+            processor_version=2,
             vad_model='silero_vad_v6', vad_speech_seconds=4.0, source_duration_sec=10.0,
             asr_method='vad_word_timestamps_v1', audio_source_verified=True, audio_source_basis='muxed_post_video')
     held = rows[1]
@@ -74,7 +75,7 @@ def test_exact_repair_and_unavailable_proof_readback_is_independent_and_audits_n
 
 
 @pytest.mark.parametrize('corruption', ['caption', 'transcript', 'transcript_segments', 'ocr_results',
-                                        'derived_annotation', 'status', 'audio_proof', 'unavailable_current',
+                                        'derived_annotation', 'status', 'audio_proof', 'processor_version', 'unavailable_current',
                                         'unavailable_proof', 'unavailable_previous'])
 def test_repair_mismatched_raw_fields_and_layer_proof_cannot_pass(monkeypatch, corruption):
     rows = repair_rows()
@@ -92,6 +93,8 @@ def test_repair_mismatched_raw_fields_and_layer_proof_cannot_pass(monkeypatch, c
             observed['enrichment']['layers']['transcript']['status'] = 'not_present'
         elif corruption == 'audio_proof':
             del observed['enrichment']['layers']['transcript']['audio_source_verified']
+        elif corruption == 'processor_version':
+            del observed['enrichment']['layers']['transcript']['processor_version']
         elif corruption == 'unavailable_current':
             observed['enrichment']['layers']['transcript']['evidence_current'] = True
         elif corruption == 'unavailable_previous':
@@ -102,6 +105,10 @@ def test_repair_mismatched_raw_fields_and_layer_proof_cannot_pass(monkeypatch, c
     db = DB(rows)
     result = live._verify_repair_readback(db, RepairConnection(rows, alter), {'get_peer_content_batch_tool'})
     assert result['status'] == 'incomplete' and result['videos'][target['platform_post_id']]['status'] == 'failed'
+    expected_stage = ('unavailable_provenance' if corruption in {'unavailable_current', 'unavailable_previous'} else
+                      'layer_proof' if corruption in {'status', 'audio_proof', 'processor_version', 'unavailable_proof'} else
+                      'raw_evidence')
+    assert result['videos'][target['platform_post_id']]['stage'] == expected_stage
     assert db.rows['data_ingestion_runs'][-1]['rows_updated'] == 0
     assert 'SECRET_MISMATCH' not in str(result)
 
