@@ -440,24 +440,30 @@ def get_peer_content_batch_tool(
 
 @mcp.tool()
 def get_peer_comments_tool(account: str, video_ids: list[str]):
-    """OPTIONAL drill-down: audience-response signals for named peer posts.
+    """Historical summaries only for named peer posts: themes, questions, objections.
 
-    Not part of the default analysis. Use only when a specific hypothesis needs
-    audience evidence. Returns the labelled per-video summary that was synced
-    (themes, questions, objections); raw comment text is not in this store, and for
-    a peer library comments are usually not fetched at all.
+    This store contains labelled summaries, not original comment text. When analysis
+    requests audience comments, call get_peer_top_comments_tool(account, video_id,
+    limit=15) separately for each selected video. Never substitute these historical
+    summaries for original comments.
     """
     return get_peer_comments(account, video_ids)
 
 
 @mcp.tool()
 def get_peer_top_comments_tool(account: str, video_id: str, limit: int = 15):
-    """Up to 15 most-liked releasable public comments on one verified peer video.
+    """Original comment text: up to 15 most-liked releasable comments on one peer video.
+
+    When analysis requests audience comments, call this tool separately for each
+    selected video; get_peer_content_batch_tool does not include comments. Do not
+    substitute get_peer_comments_tool, which returns historical summaries only.
+    Comments remain optional for analyses that do not require audience evidence.
 
     Supports endobowelsurgeon, drleewarren and robotic.endosurgeon. Fetches at most
     150 top-level comments on demand, reviews the full sample for privacy, then ranks
-    by observed likes. No usernames, replies or stored archive. Check status and
-    fetched/eligible/returned counts; this sample is not representative sentiment.
+    by observed likes. Original wording is preserved except narrow identifying-detail
+    redactions; health disclosures are omitted. No usernames, replies or stored archive.
+    Check status and fetched/eligible/returned counts; this sample is not representative sentiment.
     Failure returns no comment text, including when privacy review is unavailable.
     """
     return get_peer_top_comments(account, video_id, limit=limit)
