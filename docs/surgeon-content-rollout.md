@@ -143,6 +143,44 @@ Still required before completion:
 - Manually compare three varied source clips per surgeon, and verify restored DocMap
   timing alignment/provenance separately.
 
+## Acceleration — 2 December 2026
+
+**Status:** Authorised configuration; deployment and production proof are pending.
+The existing full backfill continues under the last verified release above until the
+accelerated worker reaches terminal success and runtime readback confirms its settings.
+
+Four measured 24-attempt drains took approximately 3–5 minutes. Their mean drain span
+was 3.4 minutes, leaving about 89% of the previous 30-minute interval outside a drain.
+This is scheduler occupancy, rather than a measurement of CPU utilisation.
+
+The accelerated design keeps one Railway `Data-worker` service replica and its sole
+scheduler, with a pool of two enrichment workers inside that process. Each worker
+uses its own database client and claim owner. Atomic database claims and lease-generation
+checks continue to fence writes and prevent duplicate ownership.
+
+| Setting | Authorised target |
+| --- | --- |
+| `SURGEON_WORKERS` | `2` |
+| `SURGEON_MAX_JOBS_PER_RUN` | `24` **per worker**, up to 48 layer jobs per batch |
+| Drain schedule | UTC cron `*/5`; every five minutes |
+| Batch deadline | One shared 15-minute deadline across both workers |
+| Scheduler overlap | `coalesce=True`, `max_instances=1`; one drain pool at a time |
+| `WHISPER_CPU_THREADS` | `2` per ASR process; up to four configured ASR threads across the two workers |
+| Railway service replicas | `1` |
+
+A dedicated drain lock protects the worker pool. Inventory, full-inventory metrics,
+live verification and health checks use a separate control lock so a busy drain does
+not hold their lock. A drain that reaches its deadline defers remaining work with its
+queue state preserved. Scheduler coalescing and the single-instance limit keep delayed
+or overlapping triggers from creating additional pools.
+
+Production verification must confirm the deployed application commit and these settings,
+two distinct worker lanes making durable progress, the 48-attempt ceiling and shared
+deadline, and continued control-job execution. Record observed throughput, CPU/memory
+use and failure rates before estimating completion. Catalogue-wide content completion,
+sustained metric freshness, new-post proof, manual source review and the 48-hour
+observation period remain open.
+
 ## Deployment order
 
 1. Apply the additive migration and verify backend-only grants and RLS.
@@ -161,7 +199,7 @@ The immutable marketing package pins faster-whisper 1.2.1 with PyAV 18.1.1. PyAV
 
 ## Scheduled jobs
 
-The scheduler explicitly uses UTC. Inventory runs at 08:30 UTC daily; the bounded drain runs every 30 minutes; full-inventory metrics run at minute 45 hourly; authenticated live checks run at 10:15 UTC daily. These jobs use a separate lock from the existing public metric jobs. Every outcome is persisted in `data_ingestion_runs`.
+The scheduler explicitly uses UTC. Inventory runs at 08:30 UTC daily; full-inventory metrics run at minute 45 hourly; authenticated live checks run at 10:15 UTC daily. The last verified release drains every 30 minutes. The authorised acceleration changes the drain to `*/5` with two workers, scheduler coalescing and `max_instances=1`; deployment and runtime proof remain pending as recorded above. A dedicated drain lock and separate control lock keep enrichment from holding the inventory/metrics/verification/health lock. Every outcome is persisted in `data_ingestion_runs`.
 
 From the worker environment, the equivalent operator commands are:
 

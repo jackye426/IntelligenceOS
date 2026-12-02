@@ -218,19 +218,18 @@ def collect_in_child(post, layer, *, timeout=480):
     return result
 
 
-def drain_content(client, *, max_jobs=6, deadline_seconds=900, video_ids=None,
-                  collect=collect_in_child, clock=time.monotonic):
+def _drain_content_lane(client, result, *, max_jobs, started, deadline_seconds,
+                        video_ids, collect, clock):
+    """Claim one job immediately before collecting; never prefetch leased work."""
     from enrichment_queue import claim_jobs, complete_job, fail_job
-
-    started = clock()
-    owner = f"surgeon-worker-{uuid.uuid4()}"
-    result = {"status": "ok", "completed": 0, "failed": 0, "attempted": 0}
-    for _ in range(max(0, min(max_jobs, 24))):
+    for _ in range(max_jobs):
         remaining = deadline_seconds - (clock() - started)
         if remaining < 30:
+            result["stop_reason"] = "deadline"
             break
-        jobs = claim_jobs(client, owner, limit=1, lease_seconds=900, video_ids=video_ids)
+        jobs = claim_jobs(client, result["owner"], limit=1, lease_seconds=900, video_ids=video_ids)
         if not jobs:
+            result["stop_reason"] = "queue_empty"
             break
         job = jobs[0]
         result["attempted"] += 1
@@ -241,6 +240,9 @@ def drain_content(client, *, max_jobs=6, deadline_seconds=900, video_ids=None,
             rows = query.limit(2).execute().data or []
             if len(rows) != 1:
                 raise ValueError("no scoped source row")
+            remaining = deadline_seconds - (clock() - started)
+            if remaining <= 10:
+                raise TimeoutError("enrichment batch deadline reached")
             evidence = collect(rows[0], job["layer"], timeout=max(1, min(480, int(remaining) - 10)))
             complete_job(client, job, evidence)
             result["completed"] += 1
@@ -253,7 +255,80 @@ def drain_content(client, *, max_jobs=6, deadline_seconds=900, video_ids=None,
                 pass
     if result["failed"]:
         result["status"] = "failed"
-    _record_run(client, "surgeon_content_enrichment", result, status="success" if not result["failed"] else "failed",
+
+
+def drain_content(client, *, max_jobs=6, deadline_seconds=900, video_ids=None,
+                  collect=collect_in_child, clock=time.monotonic, workers=1, client_factory=None):
+    """Drain up to 24 layer jobs per lane, with at most two independent clients.
+
+    Both lanes share the batch's wall-clock deadline. The caller's client is
+    reserved for the single aggregate audit when a worker factory is used.
+    The default one-lane call retains its original client and ownership.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
+    workers = min(workers, 2)
+    max_jobs = max(0, min(max_jobs, 24))
+    deadline_seconds = max(0, min(deadline_seconds, 900))
+    started = clock()
+    factory = client_factory
+    if workers > 1 and factory is None:
+        from common.supabase_client import create_worker_client
+        factory = create_worker_client
+    client_lock, owned_clients = Lock(), []
+
+    def run_lane(index):
+        result = {"lane": index, "owner": f"surgeon-worker-{uuid.uuid4()}",
+                  "status": "ok", "attempted": 0, "completed": 0, "failed": 0,
+                  "worker_failed": 0, "stop_reason": "job_limit"}
+        lane_client, owned = client, False
+        try:
+            if factory is not None:
+                # Factory invocation belongs inside the lane, never on the
+                # scheduler thread. Keep references alive to detect reuse.
+                lane_client = factory()
+                with client_lock:
+                    if lane_client is client or any(lane_client is previous for previous in owned_clients):
+                        raise ValueError("each enrichment lane requires an independent client")
+                    owned_clients.append(lane_client)
+                    owned = True
+            _drain_content_lane(lane_client, result, max_jobs=max_jobs, started=started,
+                                deadline_seconds=deadline_seconds, video_ids=video_ids,
+                                collect=collect, clock=clock)
+        except Exception as exc:
+            result.update(status="failed", worker_failed=1, stop_reason="worker_failure")
+            error_type = type(exc).__name__
+            result["error_type"] = (error_type if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", error_type)
+                                    else "WorkerError")
+        finally:
+            if owned:
+                try:
+                    from common.supabase_client import close_worker_client
+                    close_worker_client(lane_client)
+                except Exception:
+                    # Closing a lane's private transport must not discard
+                    # already acknowledged queue progress or expose errors.
+                    pass
+            result["elapsed_seconds"] = round(max(0, clock() - started), 3)
+        return result
+
+    if workers == 1:
+        lanes = [run_lane(1)]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="surgeon-drain") as executor:
+            futures = [executor.submit(run_lane, index + 1) for index in range(workers)]
+            lanes = [future.result() for future in futures]
+    result = {"status": "failed" if any(lane["status"] == "failed" for lane in lanes) else "ok",
+              "workers": workers, "attempted": sum(lane["attempted"] for lane in lanes),
+              "completed": sum(lane["completed"] for lane in lanes),
+              "failed": sum(lane["failed"] for lane in lanes),
+              "worker_failures": sum(lane["worker_failed"] for lane in lanes),
+              "elapsed_seconds": round(max(0, clock() - started), 3), "lanes": lanes}
+    result["total_attempted"] = result["attempted"]
+    _record_run(client, "surgeon_content_enrichment", result, status="success" if result["status"] == "ok" else "failed",
                 seen=result["attempted"], updated=result["completed"])
     return result
 

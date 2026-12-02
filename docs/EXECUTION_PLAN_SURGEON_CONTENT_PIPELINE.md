@@ -136,7 +136,7 @@ Reuse the media, speech, OCR and component collectors with an explicit account c
 
 Bypass the old peer sample-plan gate for these three allowlisted accounts. Process every accessible inventoried video. Verify downloaded streams against the source: if the source genuinely has no audio track, record speech as `not_present` after successful verification; if audio is expected but missing from the downloaded rendition, record `processing_failed`. Retain valid short speech and non-DocMap topics. Run OCR before publishing the final evidence update. Component extraction follows persisted raw evidence and must not prevent the raw packet from being readable if extraction fails.
 
-Keep enrichment separate from the existing metric capture job. Production now uses one active enrichment worker, up to 24 layer jobs per run, a 15-minute run budget, and a drain every 30 minutes. The initial six-job canary limit was raised only after all three live gates passed. A layer job is not a completed post; report both counts separately. Use bounded stage timeouts and request budgets, and defer remaining work without marking it successful.
+Keep enrichment separate from the existing metric capture job. The initial full release used one enrichment worker, up to 24 layer jobs per run, a 15-minute budget and a drain every 30 minutes. The authorised 2 December acceleration uses a pool of two workers inside the single Data-worker scheduler, with a distinct database client and claim owner per worker. Each worker may attempt 24 layer jobs, for a combined ceiling of 48, under one shared 15-minute deadline. UTC cron `*/5`, `coalesce=True` and `max_instances=1` allow one drain pool at a time. A dedicated drain lock is separate from the inventory/metrics/verification/health control lock. `WHISPER_CPU_THREADS=2` caps configured ASR concurrency at four threads across the two workers; the Railway service remains at one replica. Deployment and production proof of this acceleration are pending. A layer job is not a completed post; report both counts separately. Use bounded stage timeouts and request budgets, and defer remaining work without marking it successful.
 
 **Acceptance:** The same collector path handles backfill and new discovery; no sample membership is required; captioned speech, short speech, silent, genuinely audio-free, text-free, animated opening-caption and short-duration fixtures yield correct states; a downloaded rendition missing expected audio and partial OCR produce failures; valid peer speech is not filtered by DocMap subject keywords. Attempted work cannot be reported as completed work.
 
@@ -177,6 +177,14 @@ Observe at least two normal discovery cycles and 48 hours of queue operation, in
 ## Operating targets
 
 These are proposed release targets, to be measured during the canary. Any change must be explicit in the release record.
+
+The 2 December acceleration is authorised but awaits deployment and runtime verification.
+Measured 24-attempt batches took approximately 3–5 minutes, averaging 3.4 minutes;
+about 89% of the old 30-minute interval was outside a drain. The target is two workers,
+24 layer jobs each, every five minutes, sharing one 15-minute deadline within the sole
+Data-worker scheduler. Verify both worker lanes, non-overlapping pools, resource use and
+continued control jobs before making a throughput or completion estimate. See the
+[acceleration record](surgeon-content-rollout.md#acceleration--2-december-2026).
 
 | Measure | Target |
 | --- | --- |

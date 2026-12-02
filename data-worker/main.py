@@ -188,17 +188,27 @@ def _run_public_peer_metrics() -> dict:
 
 
 _SURGEON_JOB_LOCK = Lock()
+_SURGEON_DRAIN_LOCK = Lock()
+SURGEON_DRAIN_INTERVAL_MINUTES = 5
+
+
+def _surgeon_worker_count() -> int:
+    value = os.getenv("SURGEON_WORKERS", "1").strip()
+    if value not in {"1", "2"}:
+        raise RuntimeError("SURGEON_WORKERS must be 1 or 2")
+    return int(value)
 
 
 def _run_surgeon_job(kind: str) -> dict:
-    """A separate lock keeps heavy work out of the existing metrics scheduler."""
+    """One bounded drain pool can run alongside discovery, metrics and checks."""
     rollout = os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off").strip().lower()
     if rollout not in {"canary", "full"}:
         return {"status": "disabled"}
     video_ids = [v.strip() for v in os.getenv("SURGEON_CANARY_VIDEO_IDS", "").split(",") if v.strip()]
     if rollout == "canary" and not video_ids:
         return {"status": "blocked", "reason": "canary_video_ids_required"}
-    if not _SURGEON_JOB_LOCK.acquire(blocking=False):
+    lock = _SURGEON_DRAIN_LOCK if kind == "drain" else _SURGEON_JOB_LOCK
+    if not lock.acquire(blocking=False):
         return {"status": "skipped_overlap"}
     try:
         from surgeon_pipeline import drain_content, reconcile_inventory, refresh_catalogue_metrics, queue_health
@@ -218,9 +228,23 @@ def _run_surgeon_job(kind: str) -> dict:
                 logger.warning("Surgeon queue requires attention: %s", health)
             return health
         return drain_content(client, max_jobs=int(os.getenv("SURGEON_MAX_JOBS_PER_RUN", "6")),
+                             workers=_surgeon_worker_count(),
                              video_ids=video_ids if rollout == "canary" else None)
     finally:
-        _SURGEON_JOB_LOCK.release()
+        lock.release()
+
+
+def _register_surgeon_jobs(scheduler) -> None:
+    for kind, trigger in (
+        ("inventory", CronTrigger(hour=8, minute=30, timezone="UTC")),
+        ("drain", CronTrigger(minute=f"*/{SURGEON_DRAIN_INTERVAL_MINUTES}", timezone="UTC")),
+        ("metrics", CronTrigger(minute=45, timezone="UTC")),
+        ("verify", CronTrigger(hour=10, minute=15, timezone="UTC")),
+        ("health", CronTrigger(minute=20, timezone="UTC")),
+    ):
+        scheduler.add_job(_safe(f"surgeon_{kind}", lambda k=kind: _run_surgeon_job(k)),
+                          trigger, id=f"surgeon_{kind}", replace_existing=True,
+                          max_instances=1, coalesce=True, misfire_grace_time=120)
 
 
 def main() -> None:
@@ -234,15 +258,7 @@ def main() -> None:
 
     scheduler = BlockingScheduler(timezone="UTC")
 
-    for kind, trigger in (
-        ("inventory", CronTrigger(hour=8, minute=30)),
-        ("drain", CronTrigger(minute="0,30")),
-        ("metrics", CronTrigger(minute=45)),
-        ("verify", CronTrigger(hour=10, minute=15)),
-        ("health", CronTrigger(minute=20)),
-    ):
-        scheduler.add_job(_safe(f"surgeon_{kind}", lambda k=kind: _run_surgeon_job(k)),
-                          trigger, id=f"surgeon_{kind}", replace_existing=True, max_instances=1)
+    _register_surgeon_jobs(scheduler)
 
     if not config.SKIP_CONTENT_TRACKER:
         scheduler.add_job(
@@ -386,6 +402,9 @@ def main() -> None:
             "application_commit": os.getenv("RAILWAY_GIT_COMMIT_SHA", "unknown"),
             "marketing_pipeline_commit": installed_commit, "evidence_version": 1,
             "rollout": os.getenv("SURGEON_ENRICHMENT_ROLLOUT", "off"),
+            "workers": _surgeon_worker_count(),
+            "drain_interval_minutes": SURGEON_DRAIN_INTERVAL_MINUTES,
+            "max_jobs_per_worker": min(24, max(0, int(os.getenv("SURGEON_MAX_JOBS_PER_RUN", "6")))),
         }, status="success")
     if os.getenv("RUN_SURGEON_ON_START", "").lower() in {"1", "true", "yes"}:
         startup = (["inventory"] if os.getenv("SURGEON_INVENTORY_ON_START", "true").lower() in {"1", "true", "yes"} else [])
