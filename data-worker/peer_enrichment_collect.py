@@ -94,11 +94,28 @@ class SourceUnavailable(EnrichmentError):
 
 
 def _public_source(handle: str, video_id: str, url: str) -> dict:
-    endpoints = {url, f"https://www.tiktok.com/@{handle}/photo/{video_id}"}
     if (handle not in ACCOUNTS or not re.fullmatch(r"[0-9]{5,25}", str(video_id))
             or url != f"https://www.tiktok.com/@{handle}/video/{video_id}"):
         raise EnrichmentError("invalid_public_source_identity")
-    raw = _public_bytes(url, max_bytes=4 * 1024**2, allowed=lambda candidate: candidate in endpoints)
+    photo_url = f"https://www.tiktok.com/@{handle}/photo/{video_id}"
+    endpoints = {url, photo_url, url + "?lang=en", photo_url + "?lang=en"}
+    for index, request_url in enumerate((url, url + "?lang=en")):
+        try:
+            raw = _public_bytes(request_url, max_bytes=4 * 1024**2,
+                                allowed=lambda candidate: candidate in endpoints)
+            return _public_source_item(raw, handle, video_id, url)
+        except SourceUnavailable:
+            raise
+        except EnrichmentError as exc:
+            # A single locale query can recover an empty/inconsistent public
+            # response. Every response still needs the exact source identity;
+            # explicit access flags and unsafe redirects are never bypassed.
+            if index or exc.reason in {"public_source_url_rejected", "public_source_access_flags"}:
+                raise
+    raise EnrichmentError("public_structured_source_unavailable")
+
+
+def _public_source_item(raw: bytes, handle: str, video_id: str, url: str) -> dict:
     try:
         match = re.search(r'<script\b(?=[^>]*\bid=[\'"]__UNIVERSAL_DATA_FOR_REHYDRATION__[\'"])[^>]*>(.*?)</script>',
                           raw.decode("utf-8"), re.S)
@@ -173,7 +190,23 @@ def _source_formats(item: dict) -> list[dict]:
     for index, row in enumerate(video.get("bitrateInfo") or []):
         addr = row.get("PlayAddr") or {}
         urls = addr.get("UrlList") or []
-        candidate = next((u for u in urls if isinstance(u, str) and _media_url(u)), None)
+        fallback_urls = []
+        direct_urls = []
+        for candidate_url in urls:
+            if not isinstance(candidate_url, str) or not _media_url(candidate_url):
+                continue
+            parsed = urllib.parse.urlsplit(candidate_url)
+            if parsed.hostname == "www.tiktok.com" and parsed.path.rstrip("/") == "/aweme/v1/play":
+                query = urllib.parse.parse_qs(parsed.query)
+                file_id = addr.get("FileId") or row.get("FileId")
+                if (query.get("item_id") == [str(item.get("id"))]
+                        and (not file_id or query.get("file_id") == [str(file_id)])
+                        and (not addr.get("Uri") or query.get("video_id") == [str(addr["Uri"])])
+                        ):
+                    fallback_urls.append(candidate_url)
+            else:
+                direct_urls.append(candidate_url)
+        candidate = next(iter(fallback_urls or direct_urls), None)
         if candidate:
             formats.append({"format_id": f"public-video-{index}", "url": candidate, "ext": "mp4",
                 "vcodec": row.get("CodecType") or "h264", "acodec": "unknown",
@@ -399,6 +432,52 @@ def _photo_ocr(path: Path, handle: str, video_id: str, url: str) -> dict:
             "media_sha256": hashlib.sha256("".join(hashes).encode()).hexdigest()}}
 
 
+def _original_audio_fallback(path: Path, payload: dict, url: str) -> bool:
+    match = re.fullmatch(r"https://www\.tiktok\.com/@([^/]+)/video/([0-9]{5,25})", url)
+    if match is None:
+        raise EnrichmentError("invalid_public_source_identity")
+    item = payload.get("_public_item")
+    if not isinstance(item, dict):
+        item = _public_source(match[1], match[2], url)
+    elif (str(item.get("id")) != match[2] or (item.get("author") or {}).get("uniqueId") != match[1]
+          or any(item.get(flag) for flag in ("privateItem", "secret", "forFriend", "isProhibited", "takeDown"))):
+        raise EnrichmentError("public_source_identity_mismatch")
+    audio_rows = [row for row in _source_formats(item) if row.get("vcodec") == "none"
+                  and (_number(row.get("filesize")) is None
+                       or 0 < _number(row["filesize"]) <= MAX_MEDIA_BYTES)]
+    if not audio_rows:
+        return False
+    audio_row = max(audio_rows, key=lambda row: _number(row.get("abr")) or 0)
+    audio_bytes = _public_bytes(audio_row["url"], max_bytes=MAX_MEDIA_BYTES, allowed=_media_url)
+    for failed_media in path.glob("media.*"):
+        if failed_media.is_file():
+            failed_media.unlink()
+    (path / "media.m4a").write_bytes(audio_bytes)
+    return True
+
+
+def _probe_media(path: Path, source_duration: float | None, require_video: bool) -> tuple[Path, float, bool, bool]:
+    media = [p for p in path.glob("media.*") if p.suffix in {
+        ".mp4", ".webm", ".mov", ".mkv", ".m4a", ".aac", ".mp3", ".ogg", ".opus"}]
+    if len(media) != 1 or not 0 < media[0].stat().st_size <= MAX_MEDIA_BYTES:
+        raise EnrichmentError("invalid_media_size")
+    probe = _json(_run(["ffprobe", "-v", "error", "-show_streams", "-show_format",
+                        "-of", "json", str(media[0])], timeout=30))
+    streams = probe.get("streams") or []
+    visual = any(row.get("codec_type") == "video" for row in streams)
+    if require_video and not visual:
+        raise EnrichmentError("unsupported_visual_media")
+    duration = _number((probe.get("format") or {}).get("duration"))
+    if duration is None or not 0 < duration <= MAX_DURATION_SECONDS:
+        raise EnrichmentError("invalid_media_duration")
+    if source_duration and abs(source_duration - duration) > 2:
+        raise EnrichmentError("source_media_duration_mismatch")
+    audio = any(row.get("codec_type") == "audio" for row in streams)
+    if not visual and not audio:
+        raise EnrichmentError("missing_media_streams")
+    return media[0], duration, audio, visual
+
+
 def _media(path: Path, payload: dict, url: str, *, require_video: bool = True, allow_video_without_audio: bool = False) -> tuple[Path, dict]:
     formats = [row for row in payload.get("formats") or [] if isinstance(row, dict)]
     source_duration = _number(payload.get("duration"))
@@ -407,7 +486,7 @@ def _media(path: Path, payload: dict, url: str, *, require_video: bool = True, a
         size = _number(row.get("filesize"))
         return size is not None and 0 < size <= MAX_MEDIA_BYTES
     combined = [row for row in formats if row.get("vcodec") != "none" and row.get("acodec") != "none"]
-    fitting_combined = [row for row in combined if fits(row)]
+    fitting_combined = [row for row in combined if fits(row) and row.get("acodec") not in (None, "unknown")]
     if not require_video and not fitting_combined and not payload.get("_public_photo"):
         item = payload.get("_public_item")
         if item is None:
@@ -441,43 +520,40 @@ def _media(path: Path, payload: dict, url: str, *, require_video: bool = True, a
         if str(selected.get("format_id", "")).startswith("public-"):
             target.write_bytes(_public_bytes(selected["url"], max_bytes=MAX_MEDIA_BYTES, allowed=_media_url))
         else:
-            _run([*_yt_args(), "-f", str(selected["format_id"]), "--max-filesize", "80M",
-                  "-o", str(path / "media.%(ext)s"), url], timeout=180)
+            try:
+                _run([*_yt_args(), "-f", str(selected["format_id"]), "--max-filesize", "80M",
+                      "-o", str(path / "media.%(ext)s"), url], timeout=180)
+            except EnrichmentError as exc:
+                if require_video or exc.reason != "provider_command_failed":
+                    raise
+                # A failed CDN download is not evidence that the source lacks
+                # audio. Recover only source-advertised original AudioInfo,
+                # never the extractor's generic music rendition.
+                if not _original_audio_fallback(path, payload, url):
+                    raise exc
+                use_source_audio = True
     else:
         use_source_audio = False
         _run([*_yt_args(), "-f", "b[vcodec!=none][acodec!=none]/bv*+ba/b",
               "--merge-output-format", "mp4", "--max-filesize", "80M",
               "-o", str(path / "media.%(ext)s"), url], timeout=180)
-    media = [p for p in path.glob("media.*") if p.suffix in {
-        ".mp4", ".webm", ".mov", ".mkv", ".m4a", ".aac", ".mp3", ".ogg", ".opus"}]
-    if len(media) != 1 or not 0 < media[0].stat().st_size <= MAX_MEDIA_BYTES:
-        raise EnrichmentError("invalid_media_size")
-    probe = _json(_run(["ffprobe", "-v", "error", "-show_streams", "-show_format",
-                        "-of", "json", str(media[0])], timeout=30))
-    streams = probe.get("streams") or []
-    visual = any(row.get("codec_type") == "video" for row in streams)
-    if require_video and not visual:
-        raise EnrichmentError("unsupported_visual_media")
-    duration = _number((probe.get("format") or {}).get("duration"))
-    if duration is None or not 0 < duration <= MAX_DURATION_SECONDS:
-        raise EnrichmentError("invalid_media_duration")
-    if source_duration and abs(source_duration - duration) > 2:
-        raise EnrichmentError("source_media_duration_mismatch")
-    audio = any(row.get("codec_type") == "audio" for row in streams)
-    if not visual and not audio:
-        raise EnrichmentError("missing_media_streams")
+    media, duration, audio, visual = _probe_media(path, source_duration, require_video)
     advertised = _advertised_audio(payload)
+    if (not require_video and not audio and advertised is not False
+            and _original_audio_fallback(path, payload, url)):
+        use_source_audio = True
+        media, duration, audio, visual = _probe_media(path, source_duration, require_video)
     if not allow_video_without_audio and not audio and advertised is not False:
         raise EnrichmentError("expected_audio_missing" if advertised else "audio_presence_unknown")
     details = {"duration_sec": duration, "audio_present": audio,
-               "media_sha256": hashlib.sha256(media[0].read_bytes()).hexdigest()}
+               "media_sha256": hashlib.sha256(media.read_bytes()).hexdigest()}
     if not require_video:
         verified_photo_audio = payload.get("_public_photo_audio_verified") is True
         details["_source_audio_verified"] = bool(audio and (visual or use_source_audio or verified_photo_audio))
         details["_source_audio_basis"] = ("muxed_post_video" if visual else "verified_original_audio"
                                           if use_source_audio else "photo_source_audio"
                                           if verified_photo_audio else None)
-    return media[0], details
+    return media, details
 
 
 def _validate_segments(segments, transcript: str, duration: float) -> list[dict]:

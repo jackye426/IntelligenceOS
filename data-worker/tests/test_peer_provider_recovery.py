@@ -322,3 +322,140 @@ def test_fitting_muxed_video_does_not_trigger_extra_public_source_request(monkey
     monkeypatch.setattr(c,'_run',media_run(tmp_path,audio=True,video=True))
     _,details=c._media(tmp_path,{'formats':rows,'duration':561},URL,require_video=False)
     assert details['_source_audio_verified'] is True and details['_source_audio_basis']=='muxed_post_video'
+
+
+def test_ambiguous_canonical_page_gets_one_strict_locale_retry(monkeypatch):
+    calls=[]
+    def fetch(url,**kwargs):
+        calls.append(url)
+        assert kwargs['allowed'](url)
+        assert not kwargs['allowed'](URL+'?lang=fr')
+        return html({'statusCode':0,'itemInfo':{'itemStruct':item()}}) if url.endswith('?lang=en') else html({'statusCode':0})
+    monkeypatch.setattr(c,'_public_bytes',fetch)
+    assert c._public_source(HANDLE,VIDEO,URL)['id']==VIDEO
+    assert calls==[URL,URL+'?lang=en']
+
+
+def test_locale_retry_never_accepts_wrong_video_or_owner(monkeypatch):
+    calls=[]
+    def fetch(url,**kwargs):
+        calls.append(url)
+        return html({'statusCode':0,'itemInfo':{'itemStruct':item(author={'uniqueId':'other'})}})
+    monkeypatch.setattr(c,'_public_bytes',fetch)
+    with pytest.raises(c.EnrichmentError,match='public_source_owner_mismatch'):
+        c._public_source(HANDLE,VIDEO,URL)
+    assert len(calls)==2
+
+
+def test_verified_unavailability_does_not_probe_locale_again(monkeypatch):
+    calls=[]
+    def fetch(url,**kwargs):
+        calls.append(url)
+        return html({'statusCode':10204,'statusMsg':'status_deleted'})
+    monkeypatch.setattr(c,'_public_bytes',fetch)
+    with pytest.raises(c.SourceUnavailable):c._public_source(HANDLE,VIDEO,URL)
+    assert calls==[URL]
+
+
+@pytest.mark.parametrize('flag',['privateItem','secret','forFriend','isProhibited','takeDown'])
+def test_explicit_access_flags_do_not_probe_locale_again(monkeypatch,flag):
+    calls=[]
+    def fetch(url,**kwargs):
+        calls.append(url)
+        return html({'statusCode':0,'itemInfo':{'itemStruct':item(**{flag:True})}})
+    monkeypatch.setattr(c,'_public_bytes',fetch)
+    with pytest.raises(c.EnrichmentError,match='public_source_access_flags'):
+        c._public_source(HANDLE,VIDEO,URL)
+    assert calls==[URL]
+
+
+def test_native_transcript_download_failure_uses_verified_original_audio(monkeypatch,tmp_path):
+    requests=[]
+    rows=formats();rows[0]['filesize']=1234
+    def run(command,**kwargs):
+        if command[0]=='ffprobe':
+            return json.dumps({'streams':[{'codec_type':'audio'}],
+                               'format':{'duration':'561.699524'}}).encode()
+        (tmp_path/'media.mp4').write_bytes(b'failed-partial-download')
+        raise c.EnrichmentError('provider_command_failed')
+    def public_bytes(url,**kwargs):
+        requests.append(url)
+        assert kwargs['max_bytes']==c.MAX_MEDIA_BYTES
+        return b'verified-original-audio'
+    monkeypatch.setattr(c,'_run',run)
+    monkeypatch.setattr(c,'_public_source',lambda *_:source_audio_item())
+    monkeypatch.setattr(c,'_public_bytes',public_bytes)
+    media,details=c._media(tmp_path,{'formats':rows,'duration':561},URL,require_video=False)
+    assert media.name=='media.m4a' and not (tmp_path/'media.mp4').exists()
+    assert requests==[f'https://www.tiktok.com/aweme/v1/play/?item_id={VIDEO}']
+    assert details['_source_audio_verified'] is True
+    assert details['_source_audio_basis']=='verified_original_audio'
+    assert details['duration_sec']==561.699524
+
+
+def test_native_download_failure_does_not_substitute_generic_music(monkeypatch,tmp_path):
+    rows=formats();rows[0]['filesize']=1234
+    monkeypatch.setattr(c,'_run',fail_provider)
+    monkeypatch.setattr(c,'_public_source',lambda *_:item())
+    monkeypatch.setattr(c,'_public_bytes',lambda *_a,**_k:pytest.fail('no original AudioInfo'))
+    with pytest.raises(c.EnrichmentError,match='provider_command_failed'):
+        c._media(tmp_path,{'formats':rows,'duration':561},URL,require_video=False)
+
+
+def test_native_visual_failure_never_uses_an_audio_rendition(monkeypatch,tmp_path):
+    monkeypatch.setattr(c,'_run',fail_provider)
+    monkeypatch.setattr(c,'_public_source',lambda *_:pytest.fail('OCR cannot use audio fallback'))
+    with pytest.raises(c.EnrichmentError,match='provider_command_failed'):
+        c._media(tmp_path,{'formats':formats(),'duration':561},URL,require_video=True,
+                 allow_video_without_audio=True)
+
+
+@pytest.mark.parametrize('extra,query',[
+    ({},''),({'FileId':'original-file'},'&file_id=original-file'),
+    ({'Uri':'original-uri'},'&video_id=original-uri')])
+def test_verified_video_fallback_is_preferred_to_unavailable_cdn(extra,query):
+    fallback=f'https://www.tiktok.com/aweme/v1/play/?item_id={VIDEO}'+query
+    value=item(video={'bitrateInfo':[{'PlayAddr':{'UrlList':[
+        'https://v16-webapp-prime.us.tiktok.com/expired-cdn',fallback],**extra}}]})
+    assert c._source_formats(value)[0]['url']==fallback
+
+
+@pytest.mark.parametrize('extra,query',[
+    ({},'item_id=99999'),({'FileId':'original-file'},f'item_id={VIDEO}&file_id=other'),
+    ({'Uri':'original-uri'},f'item_id={VIDEO}&video_id=other')])
+def test_video_fallback_identity_mismatch_is_never_used(extra,query):
+    direct='https://v16-webapp-prime.us.tiktok.com/correct-source-object'
+    value=item(video={'bitrateInfo':[{'PlayAddr':{'UrlList':[direct,
+        'https://www.tiktok.com/aweme/v1/play/?'+query],**extra}}]})
+    assert c._source_formats(value)[0]['url']==direct
+
+
+def test_missing_native_audio_is_recovered_with_verified_original_audio(monkeypatch,tmp_path):
+    rows=formats();rows[0]['filesize']=1234
+    def run(command,**kwargs):
+        if command[0]=='ffprobe':
+            audio=command[-1].endswith('.m4a')
+            return json.dumps({'streams':[{'codec_type':'audio' if audio else 'video'}],
+                               'format':{'duration':'561.68'}}).encode()
+        (tmp_path/'media.mp4').write_bytes(b'video-only-rendition')
+        return b''
+    monkeypatch.setattr(c,'_run',run)
+    monkeypatch.setattr(c,'_public_source',lambda *_:source_audio_item())
+    monkeypatch.setattr(c,'_public_bytes',lambda *_a,**_kw:b'original-source-audio')
+    media,details=c._media(tmp_path,{'formats':rows,'duration':561},URL,require_video=False)
+    assert media.name=='media.m4a' and details['audio_present'] is True
+    assert details['_source_audio_basis']=='verified_original_audio'
+
+
+def test_unknown_public_video_audio_does_not_override_source_audio_info(monkeypatch,tmp_path):
+    value=source_audio_item()
+    value['video']['bitrateInfo']=[{'PlayAddr':{'UrlList':[
+        'https://v16-webapp-prime.us.tiktok.com/video-only'],'Width':720,'Height':1440,'DataSize':40057598}}]
+    payload=c._public_metadata(value,HANDLE,VIDEO,URL)
+    requests=[]
+    monkeypatch.setattr(c,'_run',media_run(tmp_path,audio=True,video=False))
+    def download(url,**kwargs):requests.append(url);return b'original-source-audio'
+    monkeypatch.setattr(c,'_public_bytes',download)
+    _,details=c._media(tmp_path,payload,URL,require_video=False)
+    assert requests==[f'https://www.tiktok.com/aweme/v1/play/?item_id={VIDEO}']
+    assert details['_source_audio_basis']=='verified_original_audio'
