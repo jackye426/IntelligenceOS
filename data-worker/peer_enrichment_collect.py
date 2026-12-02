@@ -113,12 +113,28 @@ def _public_source(handle: str, video_id: str, url: str) -> dict:
             "source_status_message": message,
             "reason": "source_reported_deleted" if message == "status_deleted" else "source_reported_restricted",
             "source_url": url, "captured_at": datetime.now(timezone.utc).isoformat()})
-    item = (detail.get("itemInfo") or {}).get("itemStruct")
-    if (status != 0 or not isinstance(item, dict) or str(item.get("id") or "") != video_id
-            or (item.get("author") or {}).get("uniqueId") != handle
-            or any(item.get(flag) for flag in ("privateItem", "secret", "forFriend", "isProhibited", "takeDown"))):
-        raise EnrichmentError("public_source_identity_mismatch")
-    return item
+    item_info = detail.get("itemInfo")
+    item = item_info.get("itemStruct") if isinstance(item_info, dict) else None
+    author = item.get("author") if isinstance(item, dict) else None
+    diagnostics = {"source_status_code": status if type(status) is int and 0 <= status <= 999999 else None,
+        "source_status_code_type": type(status).__name__ if type(status) in (int, str, bool, float, dict, list, type(None)) else "other",
+        "source_status_message": message if message in ("status_deleted", "status_self_see", "") else "other",
+        "source_item_present": isinstance(item, dict),
+        "source_video_matches": isinstance(item, dict) and str(item.get("id") or "") == video_id,
+        "source_author_matches": isinstance(author, dict) and author.get("uniqueId") == handle}
+    if type(status) is not int or status != 0:
+        reason = f"public_source_status_{status}" if type(status) is int and 0 <= status <= 999999 else "public_source_status_unverified"
+    elif not isinstance(item, dict):
+        reason = "public_source_missing_item"
+    elif not diagnostics["source_video_matches"]:
+        reason = "public_source_video_mismatch"
+    elif not diagnostics["source_author_matches"]:
+        reason = "public_source_owner_mismatch"
+    elif any(item.get(flag) for flag in ("privateItem", "secret", "forFriend", "isProhibited", "takeDown")):
+        reason = "public_source_access_flags"
+    else:
+        return item
+    raise EnrichmentError(reason, diagnostics=diagnostics)
 
 
 def _media_url(url: str) -> bool:
@@ -319,7 +335,7 @@ def _photo_source(handle: str, video_id: str, url: str) -> list[dict]:
     try:
         item = _public_source(handle, video_id, url)
     except EnrichmentError as exc:
-        if exc.reason == "public_source_identity_mismatch":
+        if exc.reason in {"public_source_identity_mismatch", "public_source_video_mismatch", "public_source_owner_mismatch", "public_source_access_flags"}:
             raise EnrichmentError("photo_source_identity_mismatch") from None
         raise
     images = (item.get("imagePost") or {}).get("images")
@@ -387,7 +403,12 @@ def _media(path: Path, payload: dict, url: str, *, require_video: bool = True, a
     formats = [row for row in payload.get("formats") or [] if isinstance(row, dict)]
     source_duration = _number(payload.get("duration"))
     source_audio = []
-    if not require_video:
+    def fits(row):
+        size = _number(row.get("filesize"))
+        return size is not None and 0 < size <= MAX_MEDIA_BYTES
+    combined = [row for row in formats if row.get("vcodec") != "none" and row.get("acodec") != "none"]
+    fitting_combined = [row for row in combined if fits(row)]
+    if not require_video and not fitting_combined and not payload.get("_public_photo"):
         item = payload.get("_public_item")
         if item is None:
             match = re.fullmatch(r"https://www\.tiktok\.com/@([^/]+)/video/([0-9]{5,25})", url)
@@ -399,11 +420,6 @@ def _media(path: Path, payload: dict, url: str, *, require_video: bool = True, a
                 item = None
         if item:
             source_audio = [row for row in _source_formats(item) if row.get("vcodec") == "none"]
-    def fits(row):
-        size = _number(row.get("filesize"))
-        return size is not None and 0 < size <= MAX_MEDIA_BYTES
-    combined = [row for row in formats if row.get("vcodec") != "none" and row.get("acodec") != "none"]
-    fitting_combined = [row for row in combined if fits(row)]
     use_source_audio = not require_video and not fitting_combined and bool(source_audio)
     candidates = ([row for row in formats if row.get("vcodec") != "none"] if require_video
                   else fitting_combined or source_audio or combined)

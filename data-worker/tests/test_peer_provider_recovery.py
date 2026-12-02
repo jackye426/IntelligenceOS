@@ -299,3 +299,26 @@ def test_same_generic_path_different_video_cannot_verify_photo_audio(monkeypatch
     result=c._metadata(HANDLE,VIDEO,URL)
     assert result['formats']!=[native]
     assert result['formats'][0]['url'].endswith('video_id=right')
+
+
+@pytest.mark.parametrize('detail,reason',[
+    ({'statusCode':10204,'statusMsg':'UNKNOWN PRIVATE TEXT'},'public_source_status_10204'),
+    ({'statusCode':'10204','statusMsg':'status_deleted'},'public_source_status_unverified'),
+    ({'statusCode':0},'public_source_missing_item'),
+    ({'statusCode':0,'itemInfo':{'itemStruct':item(id='99999')}},'public_source_video_mismatch'),
+    ({'statusCode':0,'itemInfo':{'itemStruct':item(author={'uniqueId':'wrong'})}},'public_source_owner_mismatch'),
+    ({'statusCode':0,'itemInfo':{'itemStruct':item(privateItem=True)}},'public_source_access_flags'),
+])
+def test_safe_source_diagnostics_distinguish_unverified_responses(monkeypatch,detail,reason):
+    monkeypatch.setattr(c,'_public_bytes',lambda *_,**__:html(detail))
+    with pytest.raises(c.EnrichmentError) as failure:c._public_source(HANDLE,VIDEO,URL)
+    assert failure.value.reason==reason and not isinstance(failure.value,c.SourceUnavailable)
+    assert 'PRIVATE TEXT' not in json.dumps(failure.value.diagnostics)
+
+
+def test_fitting_muxed_video_does_not_trigger_extra_public_source_request(monkeypatch,tmp_path):
+    rows=formats();rows[0]['filesize']=100
+    monkeypatch.setattr(c,'_public_source',lambda *_:pytest.fail('already verified full muxed rendition'))
+    monkeypatch.setattr(c,'_run',media_run(tmp_path,audio=True,video=True))
+    _,details=c._media(tmp_path,{'formats':rows,'duration':561},URL,require_video=False)
+    assert details['_source_audio_verified'] is True and details['_source_audio_basis']=='muxed_post_video'
