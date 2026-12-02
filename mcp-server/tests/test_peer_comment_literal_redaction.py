@@ -35,7 +35,6 @@ def test_identical_literal_quotes_are_deduplicated_without_changing_other_words(
     ('Thanks e\u0301lodie!', [{'text': 'élodie'}], 'review_redaction_quote_invalid'),
     ('Useful comment', [{'text': ''}], 'review_redaction_quote_invalid'),
     ('Useful comment', [{'text': 42}], 'review_redaction_quote_invalid'),
-    ('@alice', [{'text': '@alice'}], 'review_redaction_removes_comment'),
     ('Thanks @alice!', [{'text': '@alice'}, {'text': 'alice'}], 'review_redaction_overlap'),
     ('@alice ' * 6 + 'clear video', [{'text': '@alice'}], 'review_redaction_spans_invalid'),
     ('a' * 121 + ' useful video', [{'text': 'a' * 121}], 'review_redaction_not_narrow'),
@@ -90,3 +89,52 @@ def test_inexact_quote_correction_never_releases_partial_or_model_text(monkeypat
     assert result['status'] == 'processing_failed' and result['comments'] == []
     assert result['review_attempts'] == 2 and corrections == [None, 'review_redaction_quote_invalid']
     assert 'PRIVATE_MODEL_OUTPUT' not in str(result) and '@álïce' not in str(result)
+
+
+@pytest.mark.parametrize('text,spans', [
+    ('@alice', [{'text': '@alice'}]),
+    ('@alice!!! 🙏', [{'text': '@alice'}]),
+    ('Alice Smith', [{'text': 'Alice Smith'}]),
+    ('secret', [{'start': 0, 'end': 6}]),
+    (' @alice ! ', [{'start': 1, 'end': 7}]),
+])
+def test_valid_redactions_with_no_remaining_meaningful_text_omit_the_comment(text, spans):
+    result = pc._release([{'text': text, 'likes': 99}, {'text': 'Clear general explanation.', 'likes': 1}], {
+        'decisions': [{'id': 0, 'action': 'redact', 'spans': spans},
+                      {'id': 1, 'action': 'allow', 'spans': []}],
+    })
+    assert len(result) == 1 and result[0]['text'] == 'Clear general explanation.'
+    assert result[0]['_index'] == 1
+
+
+@pytest.mark.parametrize('identifier_only', ['@alice', '@alice!!! 🙏'])
+def test_identifier_only_comment_does_not_block_other_reviewed_comments_in_full_52_sample(monkeypatch, identifier_only):
+    account, video = 'drleewarren', '7714027087039909142'
+    url = f'https://www.tiktok.com/@{account}/video/{video}'
+    rows = [{'text': f'General explanation {i}', 'likes': i, 'created_at': None} for i in range(52)]
+    rows[0].update(text=identifier_only, likes=2000)
+    rows[25].update(text='PRIVATE HEALTH DISCLOSURE', likes=3000)
+    rows[-1].update(text='Excellent, clear explanation!', likes=900)
+    rows[-2].update(text='Thanks @alice, very useful.', likes=800)
+    monkeypatch.setattr(pc, 'fetch_tiktok_post', lambda *_args, **_kwargs: {
+        'account_handle': account, 'owner_scope': f'peer:{account}', 'platform_post_id': video, 'post_url': url})
+    monkeypatch.setattr(pc, '_collect', lambda *_: (rows, {'pages_fetched': 2, 'exhausted': True,
+                                                        'partial': False, 'sample_limit': 150}))
+    def judge(chunk, timeout):
+        choices = []
+        for i, row in enumerate(chunk):
+            action, spans = 'allow', []
+            if row['text'] == 'PRIVATE HEALTH DISCLOSURE':
+                action = 'reject'
+            elif '@alice' in row['text']:
+                action, spans = 'redact', [{'text': '@alice'}]
+            choices.append({'id': i, 'action': action, 'spans': spans})
+        return {'decisions': choices}
+    monkeypatch.setattr(pc, '_judge', judge)
+    result = pc.get_peer_top_comments(account, video)
+    assert result['status'] == 'ok' and result['fetched_count'] == 52
+    assert result['eligible_count'] == 50 and result['returned_count'] == 15
+    assert result['review_attempts'] == 1 and result['review_requests'] == 3
+    assert result['comments'][0]['text'] == 'Excellent, clear explanation!'
+    assert result['comments'][1]['text'] == 'Thanks [redacted], very useful.'
+    assert 'PRIVATE HEALTH DISCLOSURE' not in str(result) and '@alice' not in str(result)

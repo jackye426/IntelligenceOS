@@ -85,7 +85,6 @@ def test_no_eligible_comments_is_success(monkeypatch, scoped):
     {'decisions': [{'id': 1, 'action': 'allow', 'spans': []}]},
     {'decisions': [{'id': 0, 'action': 'allow', 'spans': [], 'text': 'rewritten'}]},
     {'decisions': [{'id': 0, 'action': 'redact', 'spans': [{'start': -1, 'end': 4}]}]},
-    {'decisions': [{'id': 0, 'action': 'redact', 'spans': [{'start': 0, 'end': 6}]}]},
     {'decisions': [{'id': 0, 'action': 'allow', 'spans': [{'start': 0, 'end': 1}]}]},
 ])
 def test_review_failure_never_returns_raw_comments(monkeypatch, scoped, review):

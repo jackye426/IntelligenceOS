@@ -276,12 +276,15 @@ def _release(comments: list[dict[str, Any]], review: dict[str, Any]) -> list[dic
             ordered.sort()
             if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
                 raise ReviewValidationError('review_redaction_overlap')
-            if sum(end-start for start, end in ordered) >= len(original):
-                raise ReviewValidationError('review_redaction_removes_comment')
+            remaining = ''.join(original[a:b] for a, b in _unredacted(len(original), ordered))
+            if not any(character.isalnum() for character in remaining):
+                # Valid identifier-only redactions have no safe meaningful text
+                # to release. Conservatively omit this comment, as for reject;
+                # other fully reviewed comments remain eligible. Structural or
+                # invalid-span errors above still fail the entire sample closed.
+                continue
             for start, end in reversed(ordered):
                 text = text[:start] + '[redacted]' + text[end:]
-            if not ''.join(original[a:b] for a, b in _unredacted(len(original), ordered)).strip():
-                raise ReviewValidationError('review_redaction_empty_content')
         elif spans:
             raise ReviewValidationError('review_unexpected_redactions')
         if action != 'reject' and text.strip():
