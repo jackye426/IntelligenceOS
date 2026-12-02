@@ -23,7 +23,7 @@ SortBy = Literal[
 WinnerBy = Literal["views", "saves_per_1k", "engagement"]
 
 TIKTOK_POST_COLUMNS = (
-    "id, platform_post_id, title, post_url, posted_at, hook, caption, transcript, "
+    "id, platform, platform_post_id, title, post_url, posted_at, hook, caption, transcript, "
     "metrics, metadata, topic, format, account_handle, owner_scope"
 )
 
@@ -139,30 +139,39 @@ def account_scope_enforced() -> bool:
 
 def _missing_account_column(exc: Exception) -> bool:
     text = str(exc).lower()
-    return "account_handle" in text and (
+    return any(field in text for field in ("account_handle", "owner_scope")) and (
         "column" in text or "does not exist" in text or "schema" in text
     )
 
 
 def _account_scope_error() -> RuntimeError:
     return RuntimeError(
-        "content_posts.account_handle is unavailable; apply sql/013_peer_libraries.sql "
+        "content_posts account_handle/owner_scope is unavailable; apply sql/013_peer_libraries.sql "
         "before reading TikTok libraries"
     )
 
 
-def _validate_account_rows(rows: list[dict[str, Any]], account: str | None) -> None:
+def expected_owner_scope(account: str) -> str:
+    return "docmap" if account == DEFAULT_ACCOUNT else f"peer:{account}"
+
+
+def _validate_account_rows(
+    rows: list[dict[str, Any]], account: str | None, *, video_id: str | None = None
+) -> None:
     if account is None:
         return
     mismatched = [
         str(row.get("platform_post_id"))
         for row in rows
-        if row.get("account_handle") != account
+        if (row.get("account_handle") != account
+            or row.get("owner_scope") != expected_owner_scope(account)
+            or row.get("platform") != "tiktok"
+            or (video_id is not None and str(row.get("platform_post_id")) != str(video_id)))
     ]
     if mismatched:
         raise RuntimeError(
             f"Account-scoped TikTok read for '{account}' returned {len(mismatched)} "
-            "row(s) from another or unlabelled account; refusing mixed output"
+            "row(s) with another or unlabelled account, scope, platform or video; refusing mixed output"
         )
 
 
@@ -187,7 +196,7 @@ def fetch_tiktok_posts(
             .eq("platform", "tiktok")
         )
         if with_account and account is not None:
-            q = q.eq("account_handle", account)
+            q = q.eq("account_handle", account).eq("owner_scope", expected_owner_scope(account))
         return (
             q.order("posted_at", desc=True)
             .range(offset, offset + page_size - 1)
@@ -232,7 +241,7 @@ def fetch_tiktok_post(
             .eq("platform_post_id", video_id)
         )
         if with_account and account is not None:
-            q = q.eq("account_handle", account)
+            q = q.eq("account_handle", account).eq("owner_scope", expected_owner_scope(account))
         return q.limit(1).execute().data or []
 
     if account is not None and not _ACCOUNT_COLUMN_AVAILABLE:
@@ -248,7 +257,7 @@ def fetch_tiktok_post(
                 raise _account_scope_error() from exc
             else:
                 raise
-    _validate_account_rows(rows, account)
+    _validate_account_rows(rows, account, video_id=video_id)
     return attach_tiktok_snapshot_metrics(rows)[0] if rows else None
 
 

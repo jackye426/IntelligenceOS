@@ -19,6 +19,9 @@ def _rows(n=120, jump_at=60, low=1_000, high=50_000):
         rows.append(
             {
                 "platform_post_id": f"v{i:03d}",
+                "platform": "tiktok",
+                "account_handle": "drleewarren",
+                "owner_scope": "peer:drleewarren",
                 "posted_at": f"{day.isoformat()}T00:00:00+00:00",
                 "post_url": f"https://www.tiktok.com/@drleewarren/video/v{i:03d}",
                 "title": f"title {i}",
@@ -370,6 +373,7 @@ def _mixed_rows():
         {
             "platform": "tiktok",
             "account_handle": "docmap",
+            "owner_scope": "docmap",
             "platform_post_id": f"d{i}",
             "posted_at": "2024-01-01T00:00:00+00:00",
             "metrics": {"views": 1000},
@@ -381,6 +385,7 @@ def _mixed_rows():
         {
             "platform": "tiktok",
             "account_handle": "drleewarren",
+            "owner_scope": "peer:drleewarren",
             "platform_post_id": f"p{i}",
             "posted_at": "2026-01-01T00:00:00+00:00",
             "metrics": {"views": 90000},
@@ -401,6 +406,7 @@ def test_docmap_reads_exclude_peer_rows(monkeypatch):
 
     result = ts.fetch_tiktok_posts()
     assert ("account_handle", "docmap") in log
+    assert ("owner_scope", "docmap") in log
     assert len(result) == 70
     assert all(r["account_handle"] == "docmap" for r in result)
 

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from social_metrics import TIKTOK_PEERS, owner_scope_for
+from social_metrics import TIKTOK_PEERS, owner_scope_for, tiktok_uploader_handle
 
 ACCOUNTS = ("endobowelsurgeon", *TIKTOK_PEERS)
 OPENING_SECONDS = (0, 0.5, 1, 2)
@@ -37,7 +37,7 @@ def _collect(url, handle, video_id):
                                       timeout=60))
         if str(payload.get("id") or "") != video_id or payload.get("webpage_url") != url:
             raise ValueError("unexpected video identity")
-        uploader = str(payload.get("uploader_id") or payload.get("uploader") or "").lower().lstrip("@")
+        uploader = tiktok_uploader_handle(payload)
         if uploader and uploader != handle:
             raise ValueError("unexpected account identity")
         caption = (payload.get("description") or "").strip()
