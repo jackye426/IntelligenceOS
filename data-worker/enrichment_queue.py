@@ -6,6 +6,7 @@ No provider errors, comment text or credentials are accepted by this queue.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 import json
 import math
 import re
@@ -126,7 +127,7 @@ def validate_result(layer: str, result: dict) -> dict:
         raise ValueError("invalid evidence result")
     if set(result) - {"status", "fields", "metadata", "provenance"}:
         raise ValueError("unexpected evidence keys")
-    if result.get("status") not in {"present", "not_present"}:
+    if result.get("status") not in {"present", "not_present", "unavailable"}:
         raise ValueError("invalid evidence outcome")
     fields, metadata = result.get("fields", {}), result.get("metadata", {})
     provenance = result.get("provenance", {})
@@ -144,13 +145,53 @@ def validate_result(layer: str, result: dict) -> dict:
                           "processor_version", "sample_scope", "audio_status", "source_url",
                           "audio_present", "media_sha256", "reason", "version",
                           "account_handle", "video_id", "post_url", "observed_at", "processed_at",
-                          "scope", "coordinate", "slide_count"}
+                          "scope", "coordinate", "slide_count",
+                          "source_status_code", "source_status_message",
+                          "vad_model", "vad_speech_seconds", "source_duration_sec", "asr_method",
+                          "audio_source_verified", "audio_source_basis"}
     if set(provenance) - allowed_provenance:
         raise ValueError("unsupported provenance field")
     for value in provenance.values():
         if value is not None and (type(value) not in (str, int, float, bool)
                                   or isinstance(value, str) and len(value) > 512):
             raise ValueError("invalid provenance value")
+    audio_bases = {"muxed_post_video", "verified_original_audio", "photo_source_audio"}
+    if (("audio_source_verified" in provenance and type(provenance["audio_source_verified"]) is not bool)
+            or ("audio_source_basis" in provenance and provenance["audio_source_basis"] not in audio_bases)):
+        raise ValueError("invalid audio source provenance")
+    if (layer == "transcript" and result["status"] == "not_present"
+            and provenance.get("reason") == "no_detected_speech"
+            and (not _number(provenance.get("vad_speech_seconds")) or provenance["vad_speech_seconds"] != 0
+                 or provenance.get("audio_source_verified") is not True
+                 or provenance.get("audio_source_basis") not in audio_bases)):
+        raise ValueError("verified audio source required for zero VAD outcome")
+    if result["status"] == "unavailable":
+        reasons = {"status_deleted": "source_reported_deleted",
+                   "status_self_see": "source_reported_restricted"}
+        source_url = provenance.get("source_url")
+        identity = re.fullmatch(
+            r"https://www\.tiktok\.com/@(endobowelsurgeon|drleewarren|robotic\.endosurgeon)/video/([0-9]{5,25})",
+            source_url if isinstance(source_url, str) else "")
+        if (result.get("fields") != {} or result.get("metadata") != {}
+                or provenance.get("source") != "tiktok_public_page"
+                or type(provenance.get("source_status_code")) is not int
+                or provenance["source_status_code"] != 10204
+                or provenance.get("source_status_message") not in reasons
+                or provenance.get("reason") != reasons.get(provenance.get("source_status_message"))
+                or identity is None):
+            raise ValueError("verified public source outcome required")
+        for name, expected in (("account_handle", identity[1]), ("video_id", identity[2]),
+                               ("post_url", source_url)):
+            if name in provenance and provenance[name] != expected:
+                raise ValueError("source outcome identity mismatch")
+        try:
+            timestamp = provenance["captured_at"]
+            captured = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if captured.tzinfo is None or captured.utcoffset().total_seconds() != 0:
+                raise ValueError("source outcome timestamp must be UTC")
+        except (KeyError, AttributeError, TypeError, ValueError):
+            raise ValueError("source outcome timestamp required") from None
+        return json.loads(json.dumps(deepcopy(result), allow_nan=False))
     present = result["status"] == "present"
     if layer in {"caption", "transcript"}:
         value = fields.get(layer)
@@ -214,6 +255,9 @@ def validate_result(layer: str, result: dict) -> dict:
 def complete_job(client, job: dict, result: dict) -> dict:
     _job(job)
     result = validate_result(job["layer"], result)
+    if (result["status"] == "unavailable" and result["provenance"]["source_url"] !=
+            f"https://www.tiktok.com/@{job['account_handle']}/video/{job['platform_post_id']}"):
+        raise ValueError("source outcome identity mismatch")
     response = _rpc(client, "surgeon_complete_content", {
         "p_job_id": job["id"], "p_owner": job["lease_owner"],
         "p_generation": job["lease_generation"], "p_result": result,

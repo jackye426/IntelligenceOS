@@ -11,6 +11,11 @@ import pytest
 import peer_enrichment_collect as collector
 
 
+def _verified_audio_details(duration):
+    return {"duration_sec": duration, "audio_present": True,
+            "_source_audio_verified": True, "_source_audio_basis": "muxed_post_video"}
+
+
 def _fake_component_provider(monkeypatch, *, content='{"hook": "example"}',
                              finish="stop", refusal=None, choices=None, error=None):
     from marketing_pipeline import config
@@ -94,6 +99,7 @@ def test_component_completion_provider_error_closes_client_without_retry(monkeyp
 def no_asr_model_download(monkeypatch):
     from marketing_pipeline.tiktok.stages import transcribe_video
     monkeypatch.setattr(transcribe_video, "_get_model", lambda _: object())
+    monkeypatch.setattr(collector, "_decode_source_audio", lambda _path, media: (media, 4))
 
 
 @pytest.fixture
@@ -121,7 +127,7 @@ def test_caption_is_verbatim_scoped_and_temporary(monkeypatch, post):
     assert result["fields"] == {"caption": "Caption\n#surgery"}
     assert result["status"] == "present"
     assert result["provenance"]["post_url"] == post["post_url"]
-    assert result["provenance"]["processor_version"] == 1
+    assert result["provenance"]["processor_version"] == 2
     assert roots and not roots[0].exists()
 
 
@@ -219,9 +225,10 @@ def test_decoder_failure_does_not_become_no_speech(monkeypatch, tmp_path):
         raise collector.EnrichmentError("provider_command_failed")
 
     monkeypatch.setattr(collector, "_run", failed)
+    monkeypatch.setattr(collector, "_decode_source_audio", failed)
     with pytest.raises(collector.EnrichmentError, match="provider_command_failed"):
         collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-            {"duration_sec": 3, "audio_present": True}, "12345")
+            _verified_audio_details(3), "12345")
 
 
 @pytest.mark.parametrize("segment", [
@@ -281,34 +288,29 @@ def test_nonfinal_out_of_bounds_segment_is_never_clipped():
 def test_short_speech_keeps_timed_segments(monkeypatch, tmp_path):
     from marketing_pipeline.tiktok.stages import transcribe_video
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
-    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
-                        ([{"start": 0, "end": 1, "text": "Stop."}], "Stop."))
-    result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-        {"duration_sec": 3, "audio_present": True}, "12345")
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper("Stop."))
+    result = collector._transcript(tmp_path, tmp_path / "media.mp4", {}, _verified_audio_details(3), "12345")
     assert result["status"] == "present"
     assert result["fields"]["transcript"] == "Stop."
     assert result["metadata"]["transcript_segments"][0]["end"] == 1
 
 
-def test_normalized_boundary_has_explicit_provenance_reason(monkeypatch, tmp_path):
+def test_fresh_word_boundaries_are_never_clamped(monkeypatch, tmp_path):
     from marketing_pipeline.tiktok.stages import transcribe_video
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
-    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
-                        ([{"start": 0, "end": 1.01, "text": "Stop."}], "Stop."))
-    result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-        {"duration_sec": 1.004, "audio_present": True}, "12345")
-    assert result["metadata"]["transcript_segments"][0]["end"] == 1.004
-    assert result["provenance"]["reason"] == "speech_detected_boundary_normalized"
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper("Stop.", end=1.01))
+    with pytest.raises(collector.EnrichmentError, match="invalid_word_alignment"):
+        collector._transcript(tmp_path, tmp_path / "media.mp4", {}, _verified_audio_details(1.004), "12345")
 
 
 def test_completed_speech_processing_can_find_no_speech(monkeypatch, tmp_path):
     from marketing_pipeline.tiktok.stages import transcribe_video
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
-    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k: ([], ""))
-    result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-        {"duration_sec": 3, "audio_present": True}, "12345")
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(""))
+    result = collector._transcript(tmp_path, tmp_path / "media.mp4", {}, _verified_audio_details(3), "12345")
     assert result["status"] == "not_present"
-    assert result["provenance"]["reason"] == "no_usable_speech"
+    assert result["provenance"]["reason"] == "no_detected_speech"
+    assert result["provenance"]["vad_speech_seconds"] == 0
 
 
 @pytest.mark.parametrize("exception,code", [
@@ -327,7 +329,7 @@ def test_model_initialization_errors_have_safe_stage_classification(monkeypatch,
     monkeypatch.setattr(transcribe_video, "_get_model", fail)
     with pytest.raises(collector.EnrichmentError) as captured:
         collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-            {"duration_sec": 3, "audio_present": True}, "12345")
+            _verified_audio_details(3), "12345")
     assert captured.value.reason == code
     assert "SECRET" not in str(captured.value)
 
@@ -342,7 +344,7 @@ def test_model_download_http_error_reports_numeric_status_without_url(monkeypatc
     monkeypatch.setattr(transcribe_video, "_get_model", lambda _: (_ for _ in ()).throw(error))
     with pytest.raises(collector.EnrichmentError) as captured:
         collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-            {"duration_sec": 3, "audio_present": True}, "12345")
+            _verified_audio_details(3), "12345")
     assert captured.value.reason == "asr_model_init_http_httpstatuserror_http403"
     assert "SECRET" not in captured.value.reason
 
@@ -351,11 +353,11 @@ def test_inference_errors_are_distinct_from_model_loading(monkeypatch, tmp_path)
     from marketing_pipeline.tiktok.stages import transcribe_video
     previous_filter = transcribe_video.is_garbage_transcript
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
-    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
-                        (_ for _ in ()).throw(RuntimeError("SECRET inference failed")))
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: SimpleNamespace(transcribe=lambda *_a, **_k:
+                        (_ for _ in ()).throw(RuntimeError("SECRET inference failed"))))
     with pytest.raises(collector.EnrichmentError) as captured:
         collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-            {"duration_sec": 3, "audio_present": True}, "12345")
+            _verified_audio_details(3), "12345")
     assert captured.value.reason == "asr_inference_runtime_runtimeerror"
     assert transcribe_video.is_garbage_transcript is previous_filter
 
@@ -381,10 +383,12 @@ def test_safe_traceback_location_never_releases_full_path_or_message():
     assert "SECRET" not in json.dumps(failure.diagnostics)
 
 
-def _fake_whisper(text):
+def _fake_whisper(text, *, end=1, avg_logprob=-0.2, no_speech_prob=0.1):
     def transcribe(*_args, **_kwargs):
-        segments = [SimpleNamespace(start=0, end=3, text=text)] if text else []
-        return iter(segments), SimpleNamespace(duration=4, language="en")
+        words = [SimpleNamespace(start=0, end=end, word=" " + text)]
+        segments = [SimpleNamespace(start=0, end=end, text=text, words=words,
+            avg_logprob=avg_logprob, no_speech_prob=no_speech_prob, compression_ratio=1.1)] if text else []
+        return iter(segments), SimpleNamespace(duration=4, duration_after_vad=1 if text else 0, language="en")
     return SimpleNamespace(transcribe=transcribe)
 
 
@@ -395,7 +399,7 @@ def test_meaningful_full_speech_with_closing_outro_is_preserved(monkeypatch, tmp
     monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(speech))
     with collector._peer_context("endobowelsurgeon", tmp_path / "isolated"):
         result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-            {"duration_sec": 4, "audio_present": True}, "12345")
+            _verified_audio_details(4), "12345")
     assert result["status"] == "present"
     assert result["fields"]["transcript"] == speech
     assert result["metadata"]["transcript_segments"][0]["text"] == speech
@@ -405,11 +409,11 @@ def test_meaningful_full_speech_with_closing_outro_is_preserved(monkeypatch, tmp
 def test_rejected_nonempty_asr_is_processing_failure_not_silence(monkeypatch, tmp_path, speech):
     from marketing_pipeline.tiktok.stages import transcribe_video
     monkeypatch.setattr(collector, "_run", lambda *_a, **_k: b"")
-    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(speech))
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(speech, avg_logprob=-1.3, no_speech_prob=0.8))
     with collector._peer_context("endobowelsurgeon", tmp_path / "isolated"):
-        with pytest.raises(collector.EnrichmentError, match="speech_quality_rejected"):
+        with pytest.raises(collector.EnrichmentError, match="asr_acoustic_quality_rejected"):
             collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-                {"duration_sec": 4, "audio_present": True}, "12345")
+                _verified_audio_details(4), "12345")
 
 
 def test_truly_empty_asr_is_a_valid_negative(monkeypatch, tmp_path):
@@ -418,7 +422,7 @@ def test_truly_empty_asr_is_a_valid_negative(monkeypatch, tmp_path):
     monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper(""))
     with collector._peer_context("endobowelsurgeon", tmp_path / "isolated"):
         result = collector._transcript(tmp_path, tmp_path / "media.mp4", {},
-            {"duration_sec": 4, "audio_present": True}, "12345")
+            _verified_audio_details(4), "12345")
     assert result["status"] == "not_present"
     assert result["fields"]["transcript"] == ""
 
@@ -480,7 +484,10 @@ def test_actual_collector_packets_pass_queue_validation(monkeypatch, post, layer
     def media(path, payload, url, **kwargs):
         target = path / "media.mp4"
         target.write_bytes(b"media")
-        return target, {"duration_sec": 3, "audio_present": True, "media_sha256": "0" * 64}
+        source_details = {"duration_sec": 3, "audio_present": True, "media_sha256": "0" * 64}
+        if kwargs.get("require_video") is False:
+            source_details.update(_verified_audio_details(3))
+        return target, source_details
 
     def run(command, **kwargs):
         if command[0] == "ffmpeg" and command[-1].endswith(".png"):
@@ -489,8 +496,7 @@ def test_actual_collector_packets_pass_queue_validation(monkeypatch, post, layer
 
     monkeypatch.setattr(collector, "_media", media)
     monkeypatch.setattr(collector, "_run", run)
-    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
-                        ([{"start": 0, "end": 1, "text": "Stop."}], "Stop."))
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda _: _fake_whisper("Stop."))
     post["caption"], post["transcript"] = "Stop.", "Stop."
     monkeypatch.setattr(collector, "_component_completion", lambda *_: json.dumps({
         "hook": {"text": "Stop.", "type": "warning"}, "main_claim": {"text": "Stop."},

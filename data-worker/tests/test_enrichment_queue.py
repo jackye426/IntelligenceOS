@@ -20,7 +20,8 @@ from enrichment_queue import (
 )
 
 MIGRATIONS = [Path(__file__).resolve().parents[2] / "sql" / name for name in (
-    "018_surgeon_content_enrichment.sql", "019_surgeon_photo_slide_evidence.sql")]
+    "018_surgeon_content_enrichment.sql", "019_surgeon_photo_slide_evidence.sql",
+    "020_surgeon_source_outcomes.sql")]
 
 
 def result(layer, text="verified"):
@@ -405,16 +406,23 @@ def test_sql_all_actual_collector_packets_persist_through_rpc(db, monkeypatch):
     def media(path, payload, url, **_kwargs):
         target = path / "media.mp4"
         target.write_bytes(b"media")
-        return target, {"duration_sec": 3, "audio_present": True, "media_sha256": "0" * 64}
+        details = {"duration_sec": 3, "audio_present": True, "media_sha256": "0" * 64}
+        if not _kwargs.get("require_video", True):
+            details.update(_source_audio_verified=True, _source_audio_basis="muxed_post_video")
+        return target, details
     def run(command, **kwargs):
         if command[0] == "ffmpeg" and command[-1].endswith(".png"):
             Path(command[-1]).write_bytes(b"frame")
         return b"A banner" if command[0] == "tesseract" else b""
     monkeypatch.setattr(collector, "_media", media)
     monkeypatch.setattr(collector, "_run", run)
-    monkeypatch.setattr(transcribe_video, "_get_model", lambda *_: object())
-    monkeypatch.setattr(transcribe_video, "transcribe_media", lambda *_a, **_k:
-        ([{"start": 0, "end": 1, "text": "Stop."}], "Stop."))
+    monkeypatch.setattr(collector, "_decode_source_audio", lambda path, media: (media, 3))
+    segment = SimpleNamespace(start=0, end=1, text="Stop.", avg_logprob=-0.2,
+        no_speech_prob=0.1, compression_ratio=1.1,
+        words=[SimpleNamespace(start=0, end=1, word=" Stop.")])
+    model = SimpleNamespace(transcribe=lambda *_a, **_k:
+        (iter([segment]), SimpleNamespace(duration=3, duration_after_vad=1)))
+    monkeypatch.setattr(transcribe_video, "_get_model", lambda *_: model)
     monkeypatch.setattr(collector, "_component_completion", lambda *_: json.dumps({
         "hook": {"text": "Stop.", "type": "warning"}, "main_claim": {"text": "Stop."},
         "supporting_explanation": {"summary": "An instruction"}}))

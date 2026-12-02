@@ -90,6 +90,105 @@ word-alignment recovery and a reclaimed deployment-interrupted job with lease ge
 2. One separate transcript remains on bounded retry for a word/text alignment mismatch;
 full catalogue enrichment and the 48-hour/new-video observation gates remain open.
 
+## Exhausted job repair on 2 December 2026
+
+The repair baseline was captured at **07:38:23 UTC**: **1,623 completed layer jobs,
+87 exhausted jobs and 74 pending component jobs**, with no processing or retry jobs.
+Every exhausted job had reached five attempts. All 74 pending components depend on
+at least one failed raw-content layer; adding workers cannot unblock them.
+**Repair validation is under way; the production jobs have not been requeued.**
+
+| Account | Complete accessible posts | Posts requiring repair | Exhausted layers | Blocked components |
+| --- | ---: | ---: | ---: | ---: |
+| Simon | 11 / 11 | 0 | 0 | 0 |
+| Lee Warren | 318 / 382 | 64 | 75 | 64 |
+| robotic.endosurgeon | 43 / 53 | 10 | 12 | 10 |
+
+These post counts were independently checked against stored raw evidence and
+per-layer states, rather than inferred from four completed queue jobs.
+
+| Failure class | Exhausted jobs | Required repair outcome |
+| --- | ---: | --- |
+| Word alignment | 52 | Resolve 24 cross-segment bounds, 27 word/text mismatches and one empty alignment without inventing speech or clamping timestamps. |
+| Speech quality rejection | 13 | Distinguish genuine speech, non-speech and unresolved ASR output using verified audio evidence; rejection alone does not establish silence. |
+| Invalid transcript timing | 2 | Produce valid source-based timings or retain an explicit failure. |
+| Media size handling | 2 | Recover bounded, validated media for accessible posts while preserving source identity and genuine stream/duration checks. |
+| Provider command failure | 18 | Classify six posts independently; a failed provider command is not a source-unavailability finding. |
+| Total | 87 | Repair only the exact captured jobs after the relevant collector fixes pass validation. |
+
+The repair manifest groups the two invalid-timing failures with alignment, giving
+54 alignment-category jobs, 13 speech-quality jobs, two media jobs and 18 provider jobs.
+
+Four Lee posts have strict, structured source-unavailability evidence: TikTok reports
+`10204` with `status_deleted` for `7606328197503880478` and `7670542664466468127`, and
+`status_self_see` for `7531047109525540127` and `7682741960267812126`. They remain in
+the known inventory. A verified outcome must retain the canonical source URL,
+observation time and the matching status/reason pair; it must not replace historical
+content or public counts with empty content or zeros.
+
+The two other provider-failure posts, Lee `7705354962062134558` and the robotic
+surgeon's `7607902511936130326`, are public and require content recovery. They cannot
+be excluded as unavailable because extraction failed. The same distinction applies
+to throttling, authentication, decoder and size-limit errors.
+
+Successful absence requires evidence: an explicitly observed empty caption, verified
+audio-free source, or successful speech/OCR processing that finds no content. Missing
+metadata, rejected ASR output and failed decoding remain unresolved. Repairs must not
+clear these failures by weakening identity checks, fabricating text or clipping times
+to fit an expected duration. Previous successful content stays readable with its
+original provenance.
+
+### Exact repair manifest and preservation checks
+
+The private snapshot's SHA-256 is
+`5418acd042012e6abc88d9be243d8ddd1b816ed89104b1d9b84172006e0e906d`.
+It freezes the 87 failed job IDs, their full identities, exhausted attempts,
+lease generations and `updated_at` revisions. Its DocMap evidence digest is
+`d954210a29ea1f09a2b970ea63a317e1`; the protected completed-layer digest is
+`7425216a2ab5def8fe1e5602f5b3fd6c`. These are the repair baselines, separate from the
+earlier rollout baseline and legitimate intervening DocMap ingestion.
+
+[`repair_surgeon_backfill.py`](../scripts/repair_surgeon_backfill.py) defaults to a
+read-only plan that holds all 87 jobs. Generating targeted requeue SQL requires a
+matching snapshot checksum, explicit selected IDs, an existing fix commit, passed
+validation and the corresponding validated failure categories. The generated SQL
+uses the fenced repair RPC, not an account-wide reset. Any changed revision, active
+lease, non-exhausted/completed job, identity mismatch or missing ID rejects the entire
+selected batch. Recovery history records the prior attempts, error and generation;
+the new generation prevents a stale worker from publishing.
+
+Requeueing must preserve all previously completed jobs, their owned raw fields and
+layer provenance, plus captions, transcripts, components and metrics outside the
+targeted layer. Compare the protected completed-layer digest using the baseline
+completion cutoff so new valid layer completions do not create a false mismatch.
+Also compare the owned DocMap baseline and public-metric state around the repair.
+Keep old failure state visible until the new collector actually publishes a verified
+outcome; resetting the queue is not evidence of recovery.
+
+The repair planner has **30 passing tests**, including real PostgreSQL checks of
+generated targeted SQL, stale-batch rejection, replay rejection, atomic rollback and
+preservation of completed jobs and stored evidence. Collector fixes still require
+their own regression results and actual source canaries before the selected jobs are
+released. No production recovery result is claimed by these local tests.
+
+### Repair acceptance
+
+- Every accessible inventoried post has all four version-1 layers in `present` or
+  successfully verified `not_present`, consistent with the stored raw evidence.
+- Verified deleted/restricted sources are counted separately as `unavailable`, with
+  strict structured proof. Their queue jobs may be completed, but that does not mean
+  accessible content was recovered. Unknown or failed sources remain unresolved.
+- The inventory denominator remains visible: accessible complete, verified unavailable
+  and unresolved counts sum to all known posts. Report the accessible denominator
+  separately; never silently drop a source because it failed processing.
+- The exact repair set reaches verified outcomes and unblocks dependent components,
+  with protected baseline evidence unchanged. Confirm the repaired evidence through
+  authenticated live MCP and retain the independent coverage SQL and repair audit.
+- Comments remain a separate on-demand path: one verified video per call, at most
+  **150 fetched top-level comments**, full-sample review before ranking, and at most
+  **15 returned comments**. This is not an account-wide comment archive, and the
+  durable content backfill does not fetch or retain a comment corpus.
+
 ## Required evidence contract
 
 Use one versioned contract for all three surgeons and the shared DocMap collectors. Preserve existing consumer fields where possible.
@@ -146,7 +245,7 @@ Refresh metrics for all accessible inventoried videos, including older IDs beyon
 
 Add an account-scoped individual-comments tool for one verified video per call. Keep the current summary tool compatible and describe the distinction clearly in MCP instructions. An analysis requesting audience evidence should invoke the individual-comments path automatically; it must not depend on an operator running a separate script.
 
-Use the existing public collector only after verifying that it works from the deployed environment. Fetch a bounded sample with pagination and explicit request/time limits. Review the entire fetched sample, then sort eligible comments by likes with deterministic tie-breaking, and cap at 15. Describe these as top comments within the fetched sample, not an exhaustive platform ranking.
+Use the existing public collector only after verifying that it works from the deployed environment. On demand for one verified video, fetch at most 150 top-level comments in at most three pages of 50, with explicit request/time limits. Review the entire fetched sample, then sort eligible comments by likes with deterministic tie-breaking, and cap returned comments at 15. Describe these as top comments within the fetched sample, not an exhaustive platform ranking or an account-wide archive.
 
 Preserve the existing release boundary: omit usernames and replies, exclude private health disclosures, redact identifying details narrowly, and return no text if review fails. Do not create a bulk raw-comment archive, comment embeddings, or automatic peer sentiment/theme preprocessing. Queue and audit records must not retain raw comment text. Comments are fetched on demand, so a video that has never been requested reports `not_requested`; it must not claim zero comments.
 

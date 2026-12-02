@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+from datetime import datetime
 from typing import Any
 
 from common.audit import log_tool_call
@@ -40,7 +41,20 @@ MAX_MANIFEST_PAGE = 400
 MIN_ERA_POSTS = 25
 ERA_NAMES = ("era_1", "era_2", "era_3")
 ENRICHMENT_LAYERS = ("caption", "transcript", "ocr", "components")
-LAYER_STATUSES = ("present", "not_present", "processing_failed", "pending", "unknown")
+LAYER_STATUSES = ("present", "not_present", "processing_failed", "unavailable", "pending", "unknown")
+_PROCESSED_LAYER_STATUSES = frozenset({"present", "not_present"})
+_UNAVAILABLE_REASONS = {
+    "status_deleted": "source_reported_deleted",
+    "status_self_see": "source_reported_restricted",
+}
+_PREVIOUS_SUCCESS_FIELDS = (
+    "status", "processed_at", "source", "model", "captured_at", "evidence_version", "processor_version",
+)
+_LAYER_PROOF_FIELDS = (
+    "processor_version", "captured_at", "reason", "duration_sec", "source_duration_sec",
+    "vad_model", "vad_speech_seconds", "asr_method", "audio_source_verified", "audio_source_basis",
+    "sample_scope", "audio_status", "audio_present", "language", "source_url",
+)
 
 NOT_MEASURABLE = {
     "follower_time_series": "Not available. Public data shows no follower history.",
@@ -179,6 +193,26 @@ def _evidence_flags(row: dict[str, Any]) -> dict[str, bool]:
     }
 
 
+def _verified_source_unavailable(layer: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Only an explicit, scoped public-page status establishes unavailability."""
+    if (layer.get("source") != "tiktok_public_page"
+            or type(layer.get("source_status_code")) is not int
+            or layer["source_status_code"] != 10204
+            or not isinstance(layer.get("source_status_message"), str)
+            or layer["source_status_message"] not in _UNAVAILABLE_REASONS
+            or layer.get("reason") != _UNAVAILABLE_REASONS[layer["source_status_message"]]):
+        return False
+    expected_url = (f'https://www.tiktok.com/@{row.get("account_handle")}/video/'
+                    f'{row.get("platform_post_id")}')
+    if layer.get("source_url") != expected_url or row.get("post_url") != expected_url:
+        return False
+    try:
+        captured = datetime.fromisoformat(layer["captured_at"].replace("Z", "+00:00"))
+        return captured.tzinfo is not None and captured.utcoffset() is not None
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+
+
 def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
     """Expose stored layer outcomes; legacy emptiness is never valid absence."""
     flags = _evidence_flags(row)
@@ -189,12 +223,46 @@ def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
     output = {}
     for name in ENRICHMENT_LAYERS:
         layer = layers.get(name)
-        if isinstance(layer, dict) and layer.get("status") in LAYER_STATUSES[:3]:
+        if isinstance(layer, dict) and layer.get("status") in (
+            "present", "not_present", "processing_failed", "unavailable"
+        ):
             # Only the defined provenance fields cross the MCP boundary. Raw
             # provider errors are not suitable evidence or diagnostic output.
             output[name] = {key: layer.get(key) for key in (
                 "status", "processed_at", "source", "model", "error_type", "evidence_version"
             ) if key in layer or key in ("status", "processed_at", "source")}
+            for key in _LAYER_PROOF_FIELDS:
+                value = layer.get(key)
+                if key in {"duration_sec", "source_duration_sec", "vad_speech_seconds"}:
+                    valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+                elif key in {"audio_source_verified", "audio_present"}:
+                    valid = type(value) is bool
+                else:
+                    valid = isinstance(value, str) and len(value) <= 512
+                if valid:
+                    output[name][key] = value
+            if layer["status"] == "unavailable":
+                if not _verified_source_unavailable(layer, row):
+                    output[name] = {**output[name], "status": "processing_failed",
+                                    "error_type": "InvalidSourceUnavailableEvidence"}
+                    continue
+                output[name].update({key: layer[key] for key in (
+                    "source_status_code", "source_status_message", "reason", "captured_at", "source_url"
+                )})
+                previous = layer.get("previous_success")
+                if isinstance(previous, dict) and previous.get("status") in ("present", "not_present"):
+                    output[name]["previous_success"] = {
+                        key: previous[key] for key in _PREVIOUS_SUCCESS_FIELDS
+                        if key in previous and previous[key] is not None
+                    }
+                output[name]["retained_evidence_available"] = flags[name]
+                output[name]["evidence_current"] = False
+                output[name]["retained_evidence_note"] = (
+                    "Previously stored evidence is retained, but the public source is unavailable. "
+                    "The captured_at above dates the availability check, not the retained content. "
+                    "Use previous_success for original evidence provenance; if absent, its original "
+                    "capture time and source are unknown."
+                )
         else:
             output[name] = {
                 "status": "unknown" if flags[name] else "pending",
@@ -202,7 +270,8 @@ def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
                 "source": None,
             }
     ocr = (row.get("metadata") or {}).get("ocr_evidence") or {}
-    if ocr.get("scope") == "photo_slides" and not _valid_photo_ocr(ocr):
+    if (output["ocr"]["status"] != "unavailable"
+            and ocr.get("scope") == "photo_slides" and not _valid_photo_ocr(ocr)):
         output["ocr"] = {**output["ocr"], "status": "processing_failed",
                          "error_type": "InvalidPhotoSlideEvidence"}
     return {"version": 1, "stored_version": 1 if versioned else None, "layers": output}
@@ -210,11 +279,30 @@ def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
 
 def _evidence_coverage(rows: list[dict[str, Any]]) -> dict[str, Any]:
     flags = [_evidence_flags(row) for row in rows]
+    outcomes = [_enrichment_evidence(row)["layers"] for row in rows]
     layer_counts = {name: {status: 0 for status in LAYER_STATUSES} for name in ENRICHMENT_LAYERS}
-    for row in rows:
-        for name, layer in _enrichment_evidence(row)["layers"].items():
+    for layers in outcomes:
+        for name, layer in layers.items():
             layer_counts[name][layer["status"]] += 1
+    statuses = [{layer["status"] for layer in layers.values()} for layers in outcomes]
     return {
+        "catalog_posts": len(rows),
+        "fully_processed_posts": sum(states <= _PROCESSED_LAYER_STATUSES for states in statuses),
+        "source_unavailable_posts": sum("unavailable" in states for states in statuses),
+        "processing_failed_posts": sum("processing_failed" in states for states in statuses),
+        "pending_or_unknown_posts": sum(bool(states & {"pending", "unknown"}) for states in statuses),
+        "all_layers_terminal_posts": sum(
+            states <= (_PROCESSED_LAYER_STATUSES | {"unavailable"}) for states in statuses
+        ),
+        "retained_evidence_unavailable_posts": sum(
+            any(layer.get("retained_evidence_available") for layer in layers.values()) for layers in outcomes
+        ),
+        "stored_evidence_note": (
+            "Caption, transcript, OCR and component counts below describe stored evidence, including "
+            "historical evidence retained for unavailable sources. They do not establish current public "
+            "accessibility. Enrichment layer outcomes distinguish unavailable, failed, pending and processed "
+            "posts against the full catalog_posts denominator; post outcome counts may overlap."
+        ),
         "captions": sum(flag["caption"] for flag in flags),
         "transcripts": sum(flag["transcript"] for flag in flags),
         "timed_transcripts": sum(flag["timed_transcript"] for flag in flags),

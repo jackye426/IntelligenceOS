@@ -91,41 +91,49 @@ def test_small_quantization_tail_uses_existing_annotated_clipping(source):
         "Original public speech. Closing public speech.", 127.613991) is False
 
 
-def test_transcript_recovers_only_invalid_final_bound_using_same_cached_model(monkeypatch, tmp_path, source, aligned):
+def test_fresh_complete_decode_is_independent_of_never_published_coarse_text(monkeypatch, tmp_path, source, aligned):
     from marketing_pipeline.tiktok.stages import transcribe_video as asr
     calls = []
 
     def transcribe(media, **kwargs):
         calls.append((media, kwargs))
         words = [SimpleNamespace(**word) for word in aligned["words"]]
-        # Earlier re-transcribed content is deliberately different: only the
-        # verified final word bounds may replace original evidence.
-        return iter([SimpleNamespace(text="Different earlier text.", words=[]),
-                     SimpleNamespace(text=aligned["text"], words=words)]), SimpleNamespace()
+        earlier = SimpleNamespace(start=0, end=4, text="Different earlier text.",
+            words=[SimpleNamespace(start=0, end=4, word=" Different earlier text.")],
+            avg_logprob=-0.2, no_speech_prob=0.1, compression_ratio=1.1)
+        final = SimpleNamespace(start=124.12, end=127.46, text=aligned["text"], words=words,
+            avg_logprob=-0.2, no_speech_prob=0.1, compression_ratio=1.1)
+        return iter([earlier, final]), SimpleNamespace(duration=127.613991, duration_after_vad=80)
 
     monkeypatch.setattr(asr, "_get_model", lambda _: SimpleNamespace(transcribe=transcribe))
-    original_text = "Original public speech. Closing public speech."
-    monkeypatch.setattr(asr, "transcribe_media", lambda *_a, **_kw: (source, original_text))
+    monkeypatch.setattr(asr, "transcribe_media", lambda *_a, **_kw: pytest.fail("coarse candidate is not authoritative"))
     monkeypatch.setattr(collector, "_run", lambda *_a, **_kw: b"")
+    monkeypatch.setattr(collector, "_decode_source_audio", lambda _path, media: (media, 127.613991))
     result = collector._transcript(tmp_path, Path("source.mp4"), {},
-        {"duration_sec": 127.613991, "audio_present": True}, "12345")
-    assert result["fields"]["transcript"] == original_text
-    assert result["metadata"]["transcript_segments"][0] == source[0]
+        {"duration_sec": 127.613991, "audio_present": True,
+         "_source_audio_verified": True, "_source_audio_basis": "muxed_post_video"}, "12345")
+    assert result["fields"]["transcript"] == "Different earlier text. Closing public speech."
+    assert result["metadata"]["transcript_segments"][0]["text"] == "Different earlier text."
     assert result["metadata"]["transcript_segments"][-1]["end"] == 127.46
-    assert result["provenance"]["reason"] == "speech_detected_word_aligned_final_segment"
+    assert result["provenance"]["reason"] == "speech_detected_vad_word_timestamps"
     assert calls == [("source.mp4", {"language": "en", "beam_size": 5,
-        "condition_on_previous_text": True, "vad_filter": False, "word_timestamps": True})]
+        "condition_on_previous_text": True, "vad_filter": True, "word_timestamps": True,
+        "vad_parameters": {"threshold": 0.5, "min_speech_duration_ms": 0,
+                           "min_silence_duration_ms": 2000, "speech_pad_ms": 400}})]
     assert validate_result("transcript", result) == result
 
 
-def test_interior_violation_never_invokes_second_model_pass(monkeypatch, tmp_path, source):
+def test_invalid_fresh_word_candidates_never_publish_interior_violations(monkeypatch, tmp_path, source):
     from marketing_pipeline.tiktok.stages import transcribe_video as asr
-    source[0]["end"] = 128
-    monkeypatch.setattr(asr, "_get_model", lambda _: object())
-    monkeypatch.setattr(asr, "transcribe_media", lambda *_a, **_kw:
-        (source, "Original public speech. Closing public speech."))
+    bad = SimpleNamespace(start=0, end=128, text="Invalid timing.",
+        words=[SimpleNamespace(start=0, end=128, word=" Invalid timing.")],
+        avg_logprob=-0.2, no_speech_prob=0.1, compression_ratio=1.1)
+    model = SimpleNamespace(transcribe=lambda *_a, **_kw:
+        (iter([bad]), SimpleNamespace(duration=127.613991, duration_after_vad=80)))
+    monkeypatch.setattr(asr, "_get_model", lambda _: model)
     monkeypatch.setattr(collector, "_run", lambda *_a, **_kw: b"")
-    monkeypatch.setattr(collector, "_align_final_segment", lambda *_: pytest.fail("invalid prior evidence"))
-    with pytest.raises(collector.EnrichmentError, match="invalid_transcript_timing"):
+    monkeypatch.setattr(collector, "_decode_source_audio", lambda _path, media: (media, 127.613991))
+    with pytest.raises(collector.EnrichmentError, match="invalid_word_alignment"):
         collector._transcript(tmp_path, Path("source.mp4"), {},
-            {"duration_sec": 127.613991, "audio_present": True}, "12345")
+            {"duration_sec": 127.613991, "audio_present": True,
+             "_source_audio_verified": True, "_source_audio_basis": "muxed_post_video"}, "12345")

@@ -138,8 +138,9 @@ def test_one_lane_claim_failure_keeps_its_progress_and_other_lane_running(monkey
                                     collect=lambda *_a, **_kw: {})
     assert result["completed"] == result["attempted"] == 4
     assert result["status"] == "failed" and result["worker_failures"] == 1 and result["failed"] == 0
-    assert [lane["completed"] for lane in result["lanes"]] == [1, 3]
-    assert result["lanes"][0]["error_type"] == "ConnectionError"
+    assert sorted(lane["completed"] for lane in result["lanes"]) == [1, 3]
+    failed_lane = next(lane for lane in result["lanes"] if lane["worker_failed"])
+    assert failed_lane["completed"] == 1 and failed_lane["error_type"] == "ConnectionError"
     assert all(client.closed for client in clients)
     assert "private provider detail" not in json.dumps(result)
     assert audit[0][3]["status"] == "failed" and len(audit) == 1

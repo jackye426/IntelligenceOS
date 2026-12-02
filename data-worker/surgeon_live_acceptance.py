@@ -21,6 +21,15 @@ _TIMING_PROVENANCE_FIELDS = (
     "source_duration_sec", "final_segment_end", "duration_consistent", "validation",
     "media_alignment_revalidated",
 )
+_REPAIR_PROOF_FIELDS = (
+    "processed_at", "source", "model", "error_type", "evidence_version", "processor_version",
+    "captured_at", "reason", "source_status_code", "source_status_message", "source_url",
+    "duration_sec", "source_duration_sec", "vad_model", "vad_speech_seconds", "asr_method",
+    "audio_source_verified", "audio_source_basis", "sample_scope", "audio_status", "audio_present", "language",
+)
+_REPAIR_PREVIOUS_FIELDS = (
+    "status", "processed_at", "source", "model", "captured_at", "evidence_version", "processor_version",
+)
 
 
 def _payload(response):
@@ -121,6 +130,95 @@ def _verify_docmap_timing_restore(client, connection, tool_names):
     return result
 
 
+def _verify_repair_readback(client, connection, tool_names):
+    """Optional exact repair evidence check, independent of the positive peer gate."""
+    configured = os.getenv("SURGEON_REPAIR_READBACK_IDS", "").strip()
+    if not configured:
+        return None
+    selected = []
+    outcomes = {}
+    try:
+        selected = [value.strip() for value in configured.split(",")]
+        if (not 1 <= len(selected) <= 10 or len(set(selected)) != len(selected)
+                or any(not re.fullmatch(r"[0-9]{5,25}", value) for value in selected)):
+            selected = []
+            raise ValueError("invalid repair readback identities")
+        if "get_peer_content_batch_tool" not in tool_names:
+            raise RuntimeError("repair MCP tool unavailable")
+        by_id = {}
+        for account in ACCOUNTS:
+            for row in catalogue_rows(client, account):
+                if row.get("platform_post_id") in selected:
+                    by_id.setdefault(row["platform_post_id"], []).append(row)
+        for video_id in selected:
+            try:
+                matches = by_id.get(video_id) or []
+                if len(matches) != 1:
+                    raise RuntimeError("repair scoped identity unavailable")
+                row = matches[0]
+                account = row.get("account_handle")
+                canonical = f"https://www.tiktok.com/@{account}/video/{video_id}"
+                if (account not in ACCOUNTS or row.get("platform") != "tiktok"
+                        or row.get("owner_scope") != f"peer:{account}" or row.get("post_url") != canonical):
+                    raise RuntimeError("repair scoped identity mismatch")
+                meta = row.get("metadata") or {}
+                layers = (meta.get("enrichment") or {}).get("layers") or {}
+                statuses = {name: (layers.get(name) or {}).get("status")
+                            for name in ("caption", "transcript", "ocr", "components")}
+                if not all(status in {"present", "not_present", "unavailable"} for status in statuses.values()):
+                    outcomes[video_id] = {"status": "pending", "account": account,
+                        "terminal_layers": sum(status in {"present", "not_present", "unavailable"}
+                                               for status in statuses.values())}
+                    continue
+                packet = _call(connection, "get_peer_content_batch_tool", {"account": account, "video_ids": [video_id]})
+                posts = packet.get("posts") or []
+                if packet.get("account") != account or len(posts) != 1:
+                    raise RuntimeError("repair MCP identity mismatch")
+                observed = posts[0]
+                ocr = meta.get("ocr_evidence") or {}
+                ocr_hidden = (statuses["ocr"] == "unavailable" and observed.get("ocr_scope") == "photo_slides"
+                              and observed.get("ocr_sampling_complete") is False)
+                expected_components = meta.get("components") or None
+                if (observed.get("video_id") != video_id or observed.get("post_url") != canonical
+                        or observed.get("caption") != row.get("caption")
+                        or observed.get("transcript") != row.get("transcript")
+                        or observed.get("transcript_segments") != (meta.get("transcript_segments") or [])
+                        or observed.get("ocr_results") != ([] if ocr_hidden else ocr.get("results") or [])
+                        or observed.get("ocr_frames") != ([] if ocr_hidden else ocr.get("frames") or [])
+                        or (observed.get("derived_annotation") or {}).get("components") != expected_components):
+                    raise RuntimeError("repair raw evidence mismatch")
+                returned_layers = (observed.get("enrichment") or {}).get("layers") or {}
+                for name, status in statuses.items():
+                    expected, actual = layers[name], returned_layers.get(name) or {}
+                    if actual.get("status") != status or any(
+                            actual.get(key) != expected[key] for key in _REPAIR_PROOF_FIELDS if key in expected):
+                        raise RuntimeError("repair layer proof mismatch")
+                    if status == "unavailable":
+                        previous = expected.get("previous_success")
+                        previous = ({key: previous[key] for key in _REPAIR_PREVIOUS_FIELDS
+                                     if key in previous and previous[key] is not None}
+                                    if isinstance(previous, dict) else None)
+                        if actual.get("evidence_current") is not False or actual.get("previous_success") != previous:
+                            raise RuntimeError("repair unavailable evidence mismatch")
+                outcomes[video_id] = {"status": "passed", "account": account,
+                    "layers": statuses, "segment_count": len(observed.get("transcript_segments") or []),
+                    "ocr_result_count": len(observed.get("ocr_results") or []),
+                    "caption_chars": len(row.get("caption") or ""), "transcript_chars": len(row.get("transcript") or "")}
+            except Exception as exc:
+                outcomes[video_id] = {"status": "failed", **_error_fields(exc)}
+        passed = all(outcomes.get(video_id, {}).get("status") == "passed" for video_id in selected)
+        result = {"status": "passed" if passed else "incomplete", "videos": outcomes}
+    except Exception as exc:
+        result = {"status": "incomplete", "videos": outcomes, **_error_fields(exc)}
+    try:
+        _record_run(client, "surgeon_repair_mcp_readback", result,
+                    status="success" if result["status"] == "passed" else "failed", seen=len(selected),
+                    updated=sum(outcome.get("status") == "passed" for outcome in outcomes.values()))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Repair readback audit unavailable: %s", type(exc).__name__)
+    return result
+
+
 def verify_live_acceptance(client, *, connection=None):
     token = os.getenv("MCP_AUTH_TOKEN", "").strip()
     if connection is None and not token:
@@ -205,6 +303,7 @@ def verify_live_acceptance(client, *, connection=None):
                 outcomes[account] = {"status": "failed", "stage": stage, **_error_fields(exc)}
                 if vid is not None:
                     outcomes[account]["video_id"] = vid
+        _verify_repair_readback(client, connection, names)
     except Exception as exc:
         outcomes = {"status": "failed", "stage": stage, **_error_fields(exc)}
     finally:

@@ -30,7 +30,7 @@ MAX_DURATION_SECONDS = 1800
 ASR_FINAL_TAIL_TOLERANCE_SECONDS = 0.25
 MAX_PHOTO_SLIDES = 35
 MAX_IMAGE_BYTES = 8 * 1024**2
-VERSION = 1
+VERSION = 2
 
 
 class EnrichmentError(RuntimeError):
@@ -86,12 +86,160 @@ def _yt_args() -> list[str]:
             "--fragment-retries", "0"]
 
 
+class SourceUnavailable(EnrichmentError):
+    """Only a canonical public-page status can establish unavailability."""
+    def __init__(self, proof: dict):
+        self.proof = proof
+        super().__init__(proof["reason"])
+
+
+def _public_source(handle: str, video_id: str, url: str) -> dict:
+    endpoints = {url, f"https://www.tiktok.com/@{handle}/photo/{video_id}"}
+    if (handle not in ACCOUNTS or not re.fullmatch(r"[0-9]{5,25}", str(video_id))
+            or url != f"https://www.tiktok.com/@{handle}/video/{video_id}"):
+        raise EnrichmentError("invalid_public_source_identity")
+    raw = _public_bytes(url, max_bytes=4 * 1024**2, allowed=lambda candidate: candidate in endpoints)
+    try:
+        match = re.search(r'<script\b(?=[^>]*\bid=[\'"]__UNIVERSAL_DATA_FOR_REHYDRATION__[\'"])[^>]*>(.*?)</script>',
+                          raw.decode("utf-8"), re.S)
+        detail = json.loads(match[1])["__DEFAULT_SCOPE__"]["webapp.video-detail"]
+        if not isinstance(detail, dict):
+            raise ValueError()
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        raise EnrichmentError("public_structured_source_unavailable") from None
+    status, message = detail.get("statusCode"), detail.get("statusMsg")
+    if type(status) is int and status == 10204 and message in ("status_deleted", "status_self_see"):
+        raise SourceUnavailable({"source": "tiktok_public_page", "source_status_code": status,
+            "source_status_message": message,
+            "reason": "source_reported_deleted" if message == "status_deleted" else "source_reported_restricted",
+            "source_url": url, "captured_at": datetime.now(timezone.utc).isoformat()})
+    item = (detail.get("itemInfo") or {}).get("itemStruct")
+    if (status != 0 or not isinstance(item, dict) or str(item.get("id") or "") != video_id
+            or (item.get("author") or {}).get("uniqueId") != handle
+            or any(item.get(flag) for flag in ("privateItem", "secret", "forFriend", "isProhibited", "takeDown"))):
+        raise EnrichmentError("public_source_identity_mismatch")
+    return item
+
+
+def _media_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        return (parsed.scheme == "https" and parsed.username is None and parsed.password is None
+                and parsed.port in (None, 443) and not parsed.fragment
+                and any(host.endswith(suffix) for suffix in (
+                    ".tiktok.com", ".tiktokcdn.com", ".tiktokcdn-us.com", ".tiktokcdn-eu.com")))
+    except (ValueError, TypeError):
+        return False
+
+
+def _same_media_identity(left: str, right: str) -> bool:
+    """Match an opaque object path or explicit media IDs, never an endpoint alone."""
+    try:
+        a, b = urllib.parse.urlsplit(left), urllib.parse.urlsplit(right)
+        if not _media_url(left) or not _media_url(right) or a.path != b.path:
+            return False
+        keys = {"video_id", "item_id", "music_id", "file_id"}
+        aq, bq = urllib.parse.parse_qs(a.query), urllib.parse.parse_qs(b.query)
+        identifiers = keys & (set(aq) | set(bq))
+        if identifiers:
+            return all(aq.get(key) and aq.get(key) == bq.get(key) for key in identifiers)
+        # Signed CDN objects carry a long content token in their path. Generic
+        # /aweme/v1/play endpoints require the identity parameters above.
+        return any(re.fullmatch(r"[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9]{2,5})?", part)
+                   for part in a.path.split("/") if part)
+    except (TypeError, ValueError):
+        return False
+
+
+def _source_formats(item: dict) -> list[dict]:
+    video, formats = item.get("video") or {}, []
+    for index, row in enumerate(video.get("bitrateInfo") or []):
+        addr = row.get("PlayAddr") or {}
+        urls = addr.get("UrlList") or []
+        candidate = next((u for u in urls if isinstance(u, str) and _media_url(u)), None)
+        if candidate:
+            formats.append({"format_id": f"public-video-{index}", "url": candidate, "ext": "mp4",
+                "vcodec": row.get("CodecType") or "h264", "acodec": "unknown",
+                "width": addr.get("Width"), "height": addr.get("Height"),
+                "filesize": _number(addr.get("DataSize")), "tbr": (_number(row.get("Bitrate")) or 0) / 1000})
+    if not formats and isinstance(video.get("playAddr"), str) and _media_url(video["playAddr"]):
+        formats.append({"format_id": "public-video", "url": video["playAddr"], "ext": "mp4",
+            "vcodec": "h264", "acodec": "unknown", "width": video.get("width"),
+            "height": video.get("height"), "filesize": _number(video.get("size"))})
+    for index, row in enumerate(video.get("bitrateAudioInfo") or []):
+        urls = row.get("UrlList") or {}
+        ordered_urls = []
+        for key in ("FallbackUrl", "MainUrl", "BackupUrl"):
+            candidate_url = urls.get(key)
+            if not isinstance(candidate_url, str) or not _media_url(candidate_url):
+                continue
+            if key == "FallbackUrl":
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(candidate_url).query)
+                if query.get("item_id") != [str(item.get("id"))]:
+                    continue
+                if row.get("FileId") and query.get("file_id") != [str(row["FileId"])]:
+                    continue
+            ordered_urls.append(candidate_url)
+        candidate = next(iter(ordered_urls), None)
+        if candidate:
+            formats.append({"format_id": f"public-source-audio-{index}", "url": candidate,
+                "ext": "m4a", "vcodec": "none", "acodec": "aac",
+                "filesize": _number(row.get("AudioDataSize")), "abr": (_number(row.get("Bitrate")) or 0) / 1000})
+    return formats
+
+
+def _public_metadata(item: dict, handle: str, video_id: str, url: str) -> dict:
+    formats = _source_formats(item)
+    is_photo = bool((item.get("imagePost") or {}).get("images"))
+    music = item.get("music") or {}
+    # Photo music is its advertised soundtrack, not an assertion of speech.
+    if is_photo and isinstance(music.get("playUrl"), str) and _media_url(music["playUrl"]):
+        formats.append({"format_id": "public-photo-audio", "url": music["playUrl"],
+                        "ext": "mp3", "vcodec": "none", "acodec": "mp3"})
+    return {"id": video_id, "webpage_url": url, "uploader_id": handle,
+            "description": item.get("desc"), "duration": (item.get("video") or {}).get("duration"),
+            "formats": formats, "_public_item": item, "_public_photo": is_photo,
+            "_public_source_observed_at": datetime.now(timezone.utc).isoformat(),
+            "_public_photo_audio_verified": bool(is_photo and any(row.get("format_id") == "public-photo-audio" for row in formats)),
+            "confirmed_audio_absent": bool(is_photo and not formats and str(music.get("id")) == "0"
+                and music.get("playUrl") == "" and (item.get("video") or {}).get("playAddr") == ""
+                and (item.get("video") or {}).get("downloadAddr") == ""),
+            "_verified_no_audio": bool(is_photo and not formats and str(music.get("id")) == "0"
+                and music.get("playUrl") == "" and (item.get("video") or {}).get("playAddr") == ""
+                and (item.get("video") or {}).get("downloadAddr") == "")}
+
+
 def _metadata(handle: str, video_id: str, url: str) -> dict:
-    payload = _json(_run([*_yt_args(), "--dump-single-json", "--skip-download", url], timeout=60))
+    try:
+        payload = _json(_run([*_yt_args(), "--dump-single-json", "--skip-download", url], timeout=60))
+    except EnrichmentError:
+        return _public_metadata(_public_source(handle, video_id, url), handle, video_id, url)
     uploader = tiktok_uploader_handle(payload)
     if (str(payload.get("id") or "") != video_id or payload.get("webpage_url") != url
             or uploader != handle):
         raise EnrichmentError("provider_identity_mismatch")
+    for key in ("_public_item", "_public_photo", "confirmed_audio_absent", "_verified_no_audio", "_public_source_observed_at", "_public_photo_audio_verified"):
+        payload.pop(key, None)
+    if _only_audio_formats(payload):
+        try:
+            public_item = _public_source(handle, video_id, url)
+        except SourceUnavailable:
+            raise
+        except EnrichmentError:
+            return payload  # Audio identity remains unverified until source evidence exists.
+        if isinstance((public_item.get("imagePost") or {}).get("images"), list) and public_item["imagePost"]["images"]:
+            verified = _public_metadata(public_item, handle, video_id, url)
+            music_url = (public_item.get("music") or {}).get("playUrl")
+            music_source = music_url if isinstance(music_url, str) and _media_url(music_url) else None
+            matched = [row for row in payload.get("formats") or [] if isinstance(row, dict)
+                       and row.get("vcodec") == "none" and row.get("acodec") not in (None, "none")
+                       and isinstance(row.get("url"), str) and _media_url(row["url"])
+                       and music_source and _same_media_identity(row["url"], music_source)]
+            if matched:
+                verified["formats"] = matched
+                verified["_public_photo_audio_verified"] = True
+            return verified
     return payload
 
 
@@ -168,22 +316,12 @@ def _public_bytes(url: str, *, max_bytes: int, allowed) -> bytes:
 
 
 def _photo_source(handle: str, video_id: str, url: str) -> list[dict]:
-    endpoints = {url, f"https://www.tiktok.com/@{handle}/photo/{video_id}"}
-    raw = _public_bytes(url, max_bytes=4 * 1024**2, allowed=lambda candidate: candidate in endpoints)
     try:
-        html = raw.decode("utf-8")
-        match = re.search(r'<script\b(?=[^>]*\bid=[\'"]__UNIVERSAL_DATA_FOR_REHYDRATION__[\'"])[^>]*>(.*?)</script>',
-                          html, re.S)
-        if match is None:
-            raise ValueError("no public structured source")
-        detail = json.loads(match[1])["__DEFAULT_SCOPE__"]["webapp.video-detail"]
-        item = detail["itemInfo"]["itemStruct"]
-    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
-        raise EnrichmentError("photo_source_unavailable") from None
-    if (detail.get("statusCode") != 0 or str(item.get("id") or "") != video_id
-            or (item.get("author") or {}).get("uniqueId") != handle
-            or any(item.get(flag) for flag in ("privateItem", "secret", "forFriend", "isProhibited", "takeDown"))):
-        raise EnrichmentError("photo_source_identity_mismatch")
+        item = _public_source(handle, video_id, url)
+    except EnrichmentError as exc:
+        if exc.reason == "public_source_identity_mismatch":
+            raise EnrichmentError("photo_source_identity_mismatch") from None
+        raise
     images = (item.get("imagePost") or {}).get("images")
     if not isinstance(images, list) or not images:
         raise EnrichmentError("unsupported_visual_media")
@@ -245,10 +383,55 @@ def _photo_ocr(path: Path, handle: str, video_id: str, url: str) -> dict:
             "media_sha256": hashlib.sha256("".join(hashes).encode()).hexdigest()}}
 
 
-def _media(path: Path, payload: dict, url: str, *, require_video: bool = True) -> tuple[Path, dict]:
-    _run([*_yt_args(), "-f", "b[vcodec!=none][acodec!=none]/bv*+ba/b",
-          "--merge-output-format", "mp4", "--max-filesize", "80M",
-          "-o", str(path / "media.%(ext)s"), url], timeout=180)
+def _media(path: Path, payload: dict, url: str, *, require_video: bool = True, allow_video_without_audio: bool = False) -> tuple[Path, dict]:
+    formats = [row for row in payload.get("formats") or [] if isinstance(row, dict)]
+    source_duration = _number(payload.get("duration"))
+    source_audio = []
+    if not require_video:
+        item = payload.get("_public_item")
+        if item is None:
+            match = re.fullmatch(r"https://www\.tiktok\.com/@([^/]+)/video/([0-9]{5,25})", url)
+            try:
+                item = _public_source(match[1], match[2], url) if match else None
+            except SourceUnavailable:
+                raise
+            except EnrichmentError:
+                item = None
+        if item:
+            source_audio = [row for row in _source_formats(item) if row.get("vcodec") == "none"]
+    def fits(row):
+        size = _number(row.get("filesize"))
+        return size is not None and 0 < size <= MAX_MEDIA_BYTES
+    combined = [row for row in formats if row.get("vcodec") != "none" and row.get("acodec") != "none"]
+    fitting_combined = [row for row in combined if fits(row)]
+    use_source_audio = not require_video and not fitting_combined and bool(source_audio)
+    candidates = ([row for row in formats if row.get("vcodec") != "none"] if require_video
+                  else fitting_combined or source_audio or combined)
+    if not require_video and payload.get("_public_photo"):
+        candidates = [row for row in formats if row.get("vcodec") == "none" and row.get("acodec") != "none"]
+    candidates = [row for row in candidates if isinstance(row.get("url"), str) and _media_url(row["url"])
+                  and (_number(row.get("filesize")) is None or fits(row))]
+    def quality(row):
+        pixels = (_number(row.get("width")) or 0) * (_number(row.get("height")) or 0)
+        return (pixels, _number(row.get("abr" if use_source_audio else "tbr")) or 0)
+    if candidates:
+        selected = max(candidates, key=quality)
+        if require_video:
+            max_pixels = max((quality(row)[0] for row in formats if row.get("vcodec") != "none"), default=0)
+            if quality(selected)[0] < max_pixels:
+                raise EnrichmentError("visual_quality_bound_exceeded")
+        suffix = selected.get("ext") if selected.get("ext") in {"mp4", "webm", "mov", "mkv", "m4a", "mp3", "aac", "ogg", "opus"} else "mp4"
+        target = path / f"media.{suffix}"
+        if str(selected.get("format_id", "")).startswith("public-"):
+            target.write_bytes(_public_bytes(selected["url"], max_bytes=MAX_MEDIA_BYTES, allowed=_media_url))
+        else:
+            _run([*_yt_args(), "-f", str(selected["format_id"]), "--max-filesize", "80M",
+                  "-o", str(path / "media.%(ext)s"), url], timeout=180)
+    else:
+        use_source_audio = False
+        _run([*_yt_args(), "-f", "b[vcodec!=none][acodec!=none]/bv*+ba/b",
+              "--merge-output-format", "mp4", "--max-filesize", "80M",
+              "-o", str(path / "media.%(ext)s"), url], timeout=180)
     media = [p for p in path.glob("media.*") if p.suffix in {
         ".mp4", ".webm", ".mov", ".mkv", ".m4a", ".aac", ".mp3", ".ogg", ".opus"}]
     if len(media) != 1 or not 0 < media[0].stat().st_size <= MAX_MEDIA_BYTES:
@@ -262,14 +445,23 @@ def _media(path: Path, payload: dict, url: str, *, require_video: bool = True) -
     duration = _number((probe.get("format") or {}).get("duration"))
     if duration is None or not 0 < duration <= MAX_DURATION_SECONDS:
         raise EnrichmentError("invalid_media_duration")
+    if source_duration and abs(source_duration - duration) > 2:
+        raise EnrichmentError("source_media_duration_mismatch")
     audio = any(row.get("codec_type") == "audio" for row in streams)
     if not visual and not audio:
         raise EnrichmentError("missing_media_streams")
     advertised = _advertised_audio(payload)
-    if not audio and advertised is not False:
+    if not allow_video_without_audio and not audio and advertised is not False:
         raise EnrichmentError("expected_audio_missing" if advertised else "audio_presence_unknown")
-    return media[0], {"duration_sec": duration, "audio_present": audio,
-                      "media_sha256": hashlib.sha256(media[0].read_bytes()).hexdigest()}
+    details = {"duration_sec": duration, "audio_present": audio,
+               "media_sha256": hashlib.sha256(media[0].read_bytes()).hexdigest()}
+    if not require_video:
+        verified_photo_audio = payload.get("_public_photo_audio_verified") is True
+        details["_source_audio_verified"] = bool(audio and (visual or use_source_audio or verified_photo_audio))
+        details["_source_audio_basis"] = ("muxed_post_video" if visual else "verified_original_audio"
+                                          if use_source_audio else "photo_source_audio"
+                                          if verified_photo_audio else None)
+    return media[0], details
 
 
 def _validate_segments(segments, transcript: str, duration: float) -> list[dict]:
@@ -481,46 +673,165 @@ def _transcript(path: Path, media: Path, payload: dict, details: dict, video_id:
     if not details["audio_present"]:
         return {"status": "not_present", "fields": {"transcript": ""},
                 "metadata": {"transcript_segments": [], "transcript_status": "not_present"},
-                "provenance": {"source": "ffprobe", "reason": "verified_no_audio_stream", **details}}
-    # A decoder failure must never become an assertion that there was no speech.
-    _run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
-          "-i", str(media), "-map", "0:a:0", "-f", "null", "-"], timeout=90)
+                "provenance": {"source": "ffprobe", "reason": "verified_no_audio_stream",
+                    **{key: details[key] for key in ("duration_sec", "media_sha256", "audio_present") if key in details}}}
+    if details.get("_source_audio_verified") is not True:
+        raise EnrichmentError("source_audio_unverified")
+    # Count a complete independent PCM decode before ASR/VAD. Container video
+    # duration need not equal its audio track, and a short partial ASR decode
+    # must never establish absence over the remainder of the source.
+    decoded_media, expected_audio_duration = _decode_source_audio(path, media)
     try:
         from marketing_pipeline import config
         from marketing_pipeline.tiktok.stages import transcribe_video as asr
-        asr._get_model(config.WHISPER_MODEL)
+        model = asr._get_model(config.WHISPER_MODEL)
     except Exception as exc:
         raise _asr_error("model_init", exc) from None
-    original_filter = asr.is_garbage_transcript
-    asr.is_garbage_transcript = _checked_peer_speech_filter(original_filter)
+    # Each candidate is a complete decode of verified source audio. A failed,
+    # never-published coarse candidate is not a text constraint on a fresh ASR
+    # result: word alignment can change segmentation, punctuation and decoding.
+    retryable = {"invalid_word_alignment", "word_alignment_text_mismatch", "invalid_transcript_timing",
+                 "asr_acoustic_quality_rejected", "speech_detected_but_untranscribed", "asr_decode_text_invalid"}
+    independent = False
+    for previous_text in (True, False):
+        rows, info = _decode_vad_words(model, decoded_media, previous_text=previous_text)
+        try:
+            segments, text, decoded_duration, vad_seconds = _validate_vad_words(rows, info, details["duration_sec"],
+                expected_audio_duration=expected_audio_duration)
+            independent = not previous_text
+            break
+        except EnrichmentError as exc:
+            if not previous_text or exc.reason not in retryable:
+                raise
+    status = "present" if segments else "not_present"
+    basis = details.get("_source_audio_basis")
+    if basis not in {"muxed_post_video", "verified_original_audio", "photo_source_audio"}:
+        raise EnrichmentError("source_audio_basis_invalid")
+    return {"status": status, "fields": {"transcript": text.strip()},
+            "metadata": {"transcript_segments": segments, "transcript_status": status},
+            "provenance": {"source": "faster_whisper", "model": config.WHISPER_MODEL,
+                           "language": "en", "duration_sec": decoded_duration,
+                           "source_duration_sec": expected_audio_duration,
+                           "vad_model": "silero_vad_v6", "vad_speech_seconds": vad_seconds,
+                           "asr_method": "vad_word_timestamps_independent_v1" if independent else "vad_word_timestamps_v1",
+                           "sample_scope": "complete_source_audio", "audio_status": basis,
+                           "audio_source_verified": True, "audio_source_basis": basis,
+                           "audio_present": True, "media_sha256": details.get("media_sha256"),
+                           "reason": ("speech_detected_independent_vad_decode" if independent else "speech_detected_vad_word_timestamps")
+                           if segments else "no_detected_speech"}}
+
+
+def _decode_source_audio(path: Path, media: Path) -> tuple[Path, float]:
+    import wave
+    target = path / "source-audio-16k.wav"
+    _run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+          "-i", str(media), "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+          "-c:a", "pcm_s16le", "-f", "wav", "-y", str(target)], timeout=90)
     try:
-        segments, text = asr.transcribe_media(media, video_id, caption_hint=payload.get("description"), out_dir=path)
+        if not target.is_file() or not 0 < target.stat().st_size <= MAX_MEDIA_BYTES:
+            raise EnrichmentError("invalid_decoded_audio")
+        with wave.open(str(target), "rb") as source:
+            frames, rate = source.getnframes(), source.getframerate()
+            if (source.getnchannels() != 1 or source.getsampwidth() != 2 or rate != 16000
+                    or source.getcomptype() != "NONE" or not 0 < frames / rate <= MAX_DURATION_SECONDS + 1):
+                raise EnrichmentError("invalid_decoded_audio")
+            observed = 0
+            while chunk := source.readframes(rate * 10):
+                observed += len(chunk)
+            if observed != frames * 2:
+                raise EnrichmentError("incomplete_audio_decode")
+        return target, frames / rate
+    except EnrichmentError:
+        raise
+    except (wave.Error, EOFError, OSError):
+        raise EnrichmentError("invalid_decoded_audio") from None
+
+
+def _decode_vad_words(model, media: Path, *, previous_text: bool) -> tuple[list[dict], dict]:
+    """Exhaust one bounded candidate, using the bundled Silero v6 preset."""
+    try:
+        generated, info = model.transcribe(str(media), language="en", beam_size=5,
+            condition_on_previous_text=previous_text, vad_filter=True, word_timestamps=True,
+            vad_parameters={"threshold": 0.5, "min_speech_duration_ms": 0,
+                            "min_silence_duration_ms": 2000, "speech_pad_ms": 400})
+        rows = []
+        for segment in generated:
+            rows.append({"start": segment.start, "end": segment.end, "text": segment.text,
+                "avg_logprob": getattr(segment, "avg_logprob", None),
+                "no_speech_prob": getattr(segment, "no_speech_prob", None),
+                "compression_ratio": getattr(segment, "compression_ratio", None),
+                "words": [{"start": word.start, "end": word.end, "word": word.word}
+                          for word in (segment.words or [])]})
+        return rows, {"duration_sec": getattr(info, "duration", None),
+                      "vad_speech_seconds": getattr(info, "duration_after_vad", None)}
     except EnrichmentError:
         raise
     except Exception as exc:
         raise _asr_error("inference", exc) from None
-    finally:
-        asr.is_garbage_transcript = original_filter
-    original_segments = segments
-    word_aligned = False
-    try:
-        segments = _validate_segments(segments, text, details["duration_sec"])
-    except EnrichmentError as exc:
-        if exc.reason != "invalid_transcript_timing" or not _final_alignment_eligible(segments, text, details["duration_sec"]):
-            raise
-        aligned_final = _align_final_segment(asr, config.WHISPER_MODEL, media)
-        segments = _repair_final_word_alignment(segments, text, details["duration_sec"], aligned_final)
-        word_aligned = True
-    timing_adjusted = any(original.get("end") != normalized["end"]
-                          for original, normalized in zip(original_segments, segments))
-    status = "present" if segments else "not_present"
-    return {"status": status, "fields": {"transcript": text.strip()},
-            "metadata": {"transcript_segments": segments, "transcript_status": status},
-            "provenance": {"source": "faster_whisper", "model": config.WHISPER_MODEL,
-                           "language": "en",
-                           "reason": ("speech_detected_word_aligned_final_segment" if word_aligned
-                                      else "speech_detected_boundary_normalized" if timing_adjusted else "speech_detected")
-                           if segments else "no_usable_speech", **details}}
+
+
+def _validate_vad_words(rows: list[dict], info: dict, source_duration: float,
+                        *, expected_audio_duration: float | None = None) -> tuple[list[dict], str, float, float]:
+    duration, vad_seconds = _number(info.get("duration_sec")), _number(info.get("vad_speech_seconds"))
+    source_duration = _number(source_duration)
+    if (duration is None or not 0 < duration <= MAX_DURATION_SECONDS + 1
+            or source_duration is None or source_duration <= 0 or vad_seconds is None
+            or not 0 <= vad_seconds <= duration):
+        raise EnrichmentError("invalid_vad_evidence")
+    expected = _number(source_duration if expected_audio_duration is None else expected_audio_duration)
+    if expected is None or expected <= 0 or abs(duration - expected) > 1 / 16000 + 1e-9:
+        raise EnrichmentError("incomplete_audio_decode")
+    if not isinstance(rows, list):
+        raise EnrichmentError("invalid_transcription")
+    if vad_seconds == 0:
+        if rows:
+            raise EnrichmentError("inconsistent_vad_evidence")
+        return [], "", duration, vad_seconds
+    if not rows:
+        raise EnrichmentError("speech_detected_but_untranscribed")
+    bound = min(duration, source_duration)
+    normalize = lambda value: re.sub(r"\s+", " ", value).strip()
+    clean, previous_start, previous_word_start, previous_word_end = [], -1.0, -1.0, -1.0
+    for raw in rows:
+        if not isinstance(raw, dict) or not isinstance(raw.get("text"), str) or not raw["text"].strip():
+            raise EnrichmentError("asr_decode_text_invalid")
+        words, text = raw.get("words"), raw["text"].strip()
+        if not isinstance(words, list) or not words:
+            raise EnrichmentError("invalid_word_alignment")
+        confidence = {key: _number(raw.get(key)) for key in ("avg_logprob", "no_speech_prob", "compression_ratio")}
+        if (any(value is None for value in confidence.values()) or not 0 <= confidence["no_speech_prob"] <= 1
+                or confidence["compression_ratio"] < 0):
+            raise EnrichmentError("asr_confidence_unavailable")
+        if (confidence["compression_ratio"] > 2.4
+                or confidence["avg_logprob"] < -1.0 and confidence["no_speech_prob"] > 0.6):
+            raise EnrichmentError("asr_acoustic_quality_rejected")
+        verified = []
+        for word in words:
+            if not isinstance(word, dict):
+                raise EnrichmentError("invalid_word_alignment")
+            start, end, token = _number(word.get("start")), _number(word.get("end")), word.get("word")
+            if (start is None or end is None or not 0 <= start <= end <= bound
+                    or start < previous_word_start or end < previous_word_end
+                    or not isinstance(token, str) or not token.strip()):
+                raise EnrichmentError("invalid_word_alignment")
+            verified.append({"start": start, "end": end, "word": token})
+            previous_word_start, previous_word_end = start, end
+        if normalize("".join(word["word"] for word in verified)) != normalize(text):
+            raise EnrichmentError("word_alignment_text_mismatch")
+        start, end = verified[0]["start"], verified[-1]["end"]
+        if not 0 <= start < end <= bound or start < previous_start:
+            raise EnrichmentError("invalid_transcript_timing")
+        model_start, model_end = _number(raw.get("start")), _number(raw.get("end"))
+        if model_start is None or model_end is None:
+            raise EnrichmentError("invalid_transcript_timing")
+        row = {"start": start, "end": end, "text": text, "alignment_words": verified,
+               "timing_method": "complete_word_alignment", **confidence}
+        if (model_start, model_end) != (start, end):
+            row.update({"model_start": model_start, "model_end": model_end,
+                        "timing_adjustment": "derived_from_complete_words"})
+        clean.append(row)
+        previous_start = start
+    return clean, " ".join(row["text"] for row in clean), duration, vad_seconds
 
 
 def _ocr(path: Path, media: Path, details: dict) -> dict:
@@ -571,7 +882,32 @@ def _component_completion(system: str, user: str, model: str) -> str:
     return content
 
 
+def _stored_unavailable_proof(post: dict) -> dict | None:
+    states = ((post.get("metadata") or {}).get("enrichment") or {}).get("layers") or {}
+    for name in ("caption", "transcript", "ocr"):
+        state = states.get(name) or {}
+        if state.get("status") != "unavailable":
+            continue
+        message = state.get("source_status_message")
+        reason = {"status_deleted": "source_reported_deleted", "status_self_see": "source_reported_restricted"}.get(message)
+        try:
+            timestamp = datetime.fromisoformat(state["captured_at"].replace("Z", "+00:00"))
+            valid_time = timestamp.tzinfo is not None and timestamp <= datetime.now(timezone.utc)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            valid_time = False
+        if (state.get("source") != "tiktok_public_page" or type(state.get("source_status_code")) is not int
+                or state["source_status_code"] != 10204 or not reason or state.get("reason") != reason
+                or state.get("source_url") != post.get("post_url") or not valid_time):
+            raise EnrichmentError("invalid_stored_unavailability_proof")
+        return {key: state[key] for key in ("source", "reason", "source_status_code",
+                "source_status_message", "source_url", "captured_at")}
+    return None
+
+
 def _components(post: dict, video_id: str) -> dict:
+    unavailable = _stored_unavailable_proof(post)
+    if unavailable:
+        return {"status": "unavailable", "fields": {}, "metadata": {}, "provenance": unavailable}
     from marketing_pipeline import config
     from marketing_pipeline.tiktok.models import TikTokVideoRecord
     from marketing_pipeline.tiktok.stages.extract_hooks import extract_hook
@@ -652,17 +988,29 @@ def collect_layer(post: dict, layer: str) -> dict:
                             raise EnrichmentError("caption_not_observed")
                         result = {"status": "present" if value.strip() else "not_present",
                                   "fields": {"caption": value}, "metadata": {},
-                                  "provenance": {"source": "yt_dlp", "reason": "creator_caption"}}
-                    elif layer == "ocr" and _only_audio_formats(payload):
+                                  "provenance": {"source": "tiktok_public_page" if "_public_item" in payload else "yt_dlp", "reason": "creator_caption",
+                                      **({"captured_at": payload["_public_source_observed_at"]} if "_public_source_observed_at" in payload else {})}}
+                    elif layer == "transcript" and payload.get("_verified_no_audio"):
+                        result = {"status": "not_present", "fields": {"transcript": ""},
+                            "metadata": {"transcript_segments": [], "transcript_status": "not_present"},
+                            "provenance": {"source": "tiktok_public_page", "reason": "verified_no_audio_source",
+                                           "source_url": url, "audio_present": False, "duration_sec": None,
+                                           "captured_at": payload["_public_source_observed_at"]}}
+                    elif layer == "ocr" and (payload.get("_public_photo") or _only_audio_formats(payload)):
                         result = _photo_ocr(root, handle, video_id, url)
                     else:
-                        media, details = _media(root, payload, url, require_video=layer == "ocr")
+                        media, details = _media(root, payload, url, require_video=layer == "ocr",
+                                                allow_video_without_audio=layer == "ocr")
                         result = (_transcript(root, media, payload, details, video_id) if layer == "transcript"
                                   else _ocr(root, media, details))
         result["provenance"].update({"version": VERSION, "processor_version": VERSION,
-            "account_handle": handle, "video_id": video_id, "post_url": url,
-            "captured_at": datetime.now(timezone.utc).isoformat()})
+            "account_handle": handle, "video_id": video_id, "post_url": url})
+        result["provenance"].setdefault("captured_at", datetime.now(timezone.utc).isoformat())
         return result
+    except SourceUnavailable as exc:
+        return {"status": "unavailable", "fields": {}, "metadata": {}, "provenance": {
+            **exc.proof, "version": VERSION, "processor_version": VERSION,
+            "account_handle": handle, "video_id": video_id, "post_url": url}}
     except EnrichmentError:
         raise
     except Exception:
