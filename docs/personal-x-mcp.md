@@ -100,6 +100,16 @@ Deployed and verified on 2026-12-03:
 - Local checks: 32 collector/sync/wrapper tests, 26 MCP/search-isolation tests
   and two PGlite grant/retry scenarios passed.
 
+Claude connection follow-up on 2026-12-03: requests carrying `Origin: https://claude.ai`
+were rejected by the transport's empty origin allowlist even with a valid token.
+`MCP_ALLOWED_ORIGINS` is now `https://claude.ai,https://chatgpt.com`; deployment
+`8aebdcc7-e712-4713-9944-43241c473bab` retains the same pinned application commit.
+Authenticated Claude-origin initialization, discovery of all 68 tools and a real
+personal-X read passed. Missing credentials return 401; unapproved origins return
+403. This is endpoint verification, not proof that the user's Claude account
+supports the limited-beta Request headers option. See `mcp_team_setup.md` for
+that restriction and the exact connection settings.
+
 Before bootstrap, a run of the original collector reported a `ValueError` for
 `swyx` while processing a provider response. Its prior saved data was preserved
 and mirrored; its latest successful check is 2026-12-02 17:03:50 UTC. The archive
