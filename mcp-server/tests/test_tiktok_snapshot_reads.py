@@ -32,7 +32,8 @@ class FakeClient:
         self.ignore_base_filters = False
         self.posts = [post("docmap", "a", 1), post("docmap", "b", 5),
                       post("docmap", "c", 3), post("endobowelsurgeon", "a", 800),
-                      post("drleewarren", "a", 900), post("docmap", "ig", 200, "instagram")]
+                      post("drleewarren", "a", 900), post("robotic.endosurgeon", "a", 950),
+                      post("docmap", "ig", 200, "instagram")]
         self.owned = [snapshot("docmap", "a", 100), snapshot("docmap", "a", 99, age=2),
                       snapshot("docmap", "a", 7000, source="display_api"),
                       snapshot("endobowelsurgeon", "a", 500),
@@ -152,6 +153,7 @@ def test_snapshot_outage_is_not_silently_current(db):
 @pytest.mark.parametrize(("account", "expected", "view"), [
     ("endobowelsurgeon", 500, "latest_social_metric_snapshots"),
     ("drleewarren", 400, "latest_public_tiktok_peer_metrics"),
+    ("robotic.endosurgeon", 600, "latest_public_tiktok_peer_metrics"),
 ])
 def test_peer_mcp_packet_uses_its_own_snapshot(db, account, expected, view):
     result = main.get_peer_content_batch_tool(account=account, video_ids=["a"])

@@ -14,10 +14,34 @@ def get_client() -> Client:
     if _client is not None:
         return _client
 
+    _client = create_worker_client()
+    return _client
+
+
+def create_worker_client() -> Client:
+    """Return a fresh client owned by one enrichment lane, without global caching."""
     if not config.SUPABASE_URL or not config.SUPABASE_SERVICE_ROLE_KEY:
         raise RuntimeError(
             "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in .env.local"
         )
 
-    _client = create_client(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY)
-    return _client
+    return create_client(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY)
+
+
+def close_worker_client(client) -> None:
+    """Release lane-owned HTTP pools; cleanup cannot hide completed queue work."""
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+        return
+    # SyncPostgrestClient calls its synchronous close method ``aclose``.
+    for name, method in (("postgrest", "aclose"), ("auth", "close")):
+        try:
+            close = getattr(getattr(client, name, None), method, None)
+            if callable(close):
+                close()
+        except Exception:
+            pass

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+from datetime import datetime
 from typing import Any
 
 from common.audit import log_tool_call
@@ -39,6 +40,21 @@ MAX_BATCH = 25
 MAX_MANIFEST_PAGE = 400
 MIN_ERA_POSTS = 25
 ERA_NAMES = ("era_1", "era_2", "era_3")
+ENRICHMENT_LAYERS = ("caption", "transcript", "ocr", "components")
+LAYER_STATUSES = ("present", "not_present", "processing_failed", "unavailable", "pending", "unknown")
+_PROCESSED_LAYER_STATUSES = frozenset({"present", "not_present"})
+_UNAVAILABLE_REASONS = {
+    "status_deleted": "source_reported_deleted",
+    "status_self_see": "source_reported_restricted",
+}
+_PREVIOUS_SUCCESS_FIELDS = (
+    "status", "processed_at", "source", "model", "captured_at", "evidence_version", "processor_version",
+)
+_LAYER_PROOF_FIELDS = (
+    "processor_version", "captured_at", "reason", "duration_sec", "source_duration_sec",
+    "vad_model", "vad_speech_seconds", "asr_method", "audio_source_verified", "audio_source_basis",
+    "sample_scope", "audio_status", "audio_present", "language", "source_url",
+)
 
 NOT_MEASURABLE = {
     "follower_time_series": "Not available. Public data shows no follower history.",
@@ -52,8 +68,8 @@ NOT_MEASURABLE = {
         "floor as a proxy, never as proof."
     ),
     "pacing_and_edit_rhythm": (
-        "Not in evidence. OCR covers opening frames only, so mid-video captioning "
-        "and edit rhythm cannot be assessed."
+        "Not in evidence. OCR covers opening video frames or observed photo slides; "
+        "mid-video captioning and edit rhythm cannot be assessed."
     ),
 }
 
@@ -81,6 +97,223 @@ MAX_CORPUS_ROWS = 5000
 def _all_rows(account: str) -> list[dict[str, Any]]:
     """Whole peer catalog. Rolling stats and eras must see every post."""
     return fetch_tiktok_posts(limit=MAX_CORPUS_ROWS, account=account)
+
+
+def _valid_photo_ocr(ocr: dict[str, Any]) -> bool:
+    """Slide indices identify images, never elapsed video time."""
+    count = ocr.get("slide_count")
+    frames, results = ocr.get("frames"), ocr.get("results")
+    if (ocr.get("scope") != "photo_slides" or ocr.get("coordinate") != "slide_index"
+            or ocr.get("sampling_complete") is not True or type(count) is not int or count < 1
+            or not isinstance(frames, list) or not isinstance(results, list)
+            or len(frames) != count or len(results) != count):
+        return False
+    return all(
+        type(frame) is int and frame == index
+        and isinstance(result, dict) and type(result.get("slide_index")) is int
+        and result["slide_index"] == index and isinstance(result.get("text"), str)
+        and not any(key in result for key in ("second", "seconds", "timestamp_sec"))
+        for index, (frame, result) in enumerate(zip(frames, results))
+    )
+
+
+def _ocr_packet(meta: dict[str, Any]) -> dict[str, Any]:
+    ocr = meta.get("ocr_evidence") or {}
+    photo = ocr.get("scope") == "photo_slides"
+    if photo:
+        complete = _valid_photo_ocr(ocr)
+        return {
+            "ocr_scope": "photo_slides",
+            "ocr_coordinate": "slide_index",
+            "ocr_note": (
+                "OCR covers all observed photo slides. Slide indices are not seconds; "
+                "video timing, pacing and editing are not established."
+                if complete else
+                "Photo slide OCR is incomplete or malformed and is not released as evidence. "
+                "Slide indices are not seconds; video timing, pacing and editing are not established."
+            ),
+            "ocr_frames": ocr["frames"] if complete else [],
+            "ocr_results": [{"slide_index": item["slide_index"], "text": item["text"]}
+                            for item in ocr["results"]] if complete else [],
+            "ocr_model": ocr.get("model"),
+            "ocr_slide_count": ocr.get("slide_count") if type(ocr.get("slide_count")) is int else None,
+            "ocr_sampling_complete": complete,
+        }
+    return {
+        "ocr_scope": "opening_frames",
+        "ocr_coordinate": "seconds",
+        "ocr_note": (
+            "On-screen text is sampled at hook timestamps only, so pacing and "
+            "mid-video captioning are not in evidence. The text is often a "
+            "FRAGMENT ('THIS IS WHY', 'KILLS YOUR') because captions animate "
+            "word by word and a frame catches mid-phrase. Treat it as a clue "
+            "to the on-screen style, never as the full on-screen hook; the "
+            "spoken transcript and caption are the complete channels."
+        ),
+        "ocr_frames": ocr.get("frames") or [],
+        "ocr_results": ocr.get("results") or [],
+        "ocr_model": ocr.get("model"),
+    }
+
+
+def _evidence_flags(row: dict[str, Any]) -> dict[str, bool]:
+    meta = row.get("metadata") or {}
+    segments = meta.get("transcript_segments") or []
+    # A flat transcript does not establish timing coverage. Reject malformed
+    # segment timings rather than count an arbitrary JSON array as evidence.
+    timed = bool(segments) and isinstance(segments, list)
+    previous_start = -1.0
+    for segment in segments if timed else []:
+        if not isinstance(segment, dict):
+            timed = False
+            break
+        start, end = segment.get("start"), segment.get("end")
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not math.isfinite(start) or not math.isfinite(end)
+                or start < 0 or end <= start or start < previous_start
+                or not isinstance(segment.get("text"), str) or not segment["text"].strip()):
+            timed = False
+            break
+        previous_start = start
+    ocr = meta.get("ocr_evidence") or {}
+    results = ocr.get("results") or []
+    photo = ocr.get("scope") == "photo_slides"
+    has_ocr = isinstance(results, list) and any(
+        isinstance(result, dict) and bool(str(result.get("text") or "").strip())
+        for result in results
+    ) and (not photo or _valid_photo_ocr(ocr))
+    return {
+        "caption": bool(str(row.get("caption") or "").strip()),
+        "transcript": bool(str(row.get("transcript") or "").strip()),
+        "timed_transcript": timed and bool(str(row.get("transcript") or "").strip()),
+        "ocr": has_ocr,
+        "opening_ocr": has_ocr and not photo,
+        "photo_ocr": has_ocr and photo,
+        "components": isinstance(meta.get("components"), dict) and bool(meta["components"]),
+    }
+
+
+def _verified_source_unavailable(layer: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Only an explicit, scoped public-page status establishes unavailability."""
+    if (layer.get("source") != "tiktok_public_page"
+            or type(layer.get("source_status_code")) is not int
+            or layer["source_status_code"] != 10204
+            or not isinstance(layer.get("source_status_message"), str)
+            or layer["source_status_message"] not in _UNAVAILABLE_REASONS
+            or layer.get("reason") != _UNAVAILABLE_REASONS[layer["source_status_message"]]):
+        return False
+    expected_url = (f'https://www.tiktok.com/@{row.get("account_handle")}/video/'
+                    f'{row.get("platform_post_id")}')
+    if layer.get("source_url") != expected_url or row.get("post_url") != expected_url:
+        return False
+    try:
+        captured = datetime.fromisoformat(layer["captured_at"].replace("Z", "+00:00"))
+        return captured.tzinfo is not None and captured.utcoffset() is not None
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+
+
+def _enrichment_evidence(row: dict[str, Any]) -> dict[str, Any]:
+    """Expose stored layer outcomes; legacy emptiness is never valid absence."""
+    flags = _evidence_flags(row)
+    stored = (row.get("metadata") or {}).get("enrichment") or {}
+    versioned = isinstance(stored, dict) and stored.get("version") == 1
+    layers = stored.get("layers") if versioned else {}
+    layers = layers if isinstance(layers, dict) else {}
+    output = {}
+    for name in ENRICHMENT_LAYERS:
+        layer = layers.get(name)
+        if isinstance(layer, dict) and layer.get("status") in (
+            "present", "not_present", "processing_failed", "unavailable"
+        ):
+            # Only the defined provenance fields cross the MCP boundary. Raw
+            # provider errors are not suitable evidence or diagnostic output.
+            output[name] = {key: layer.get(key) for key in (
+                "status", "processed_at", "source", "model", "error_type", "evidence_version"
+            ) if key in layer or key in ("status", "processed_at", "source")}
+            for key in _LAYER_PROOF_FIELDS:
+                value = layer.get(key)
+                if key in {"duration_sec", "source_duration_sec", "vad_speech_seconds"}:
+                    valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+                elif key == "processor_version":
+                    valid = (type(value) is int and value > 0) or (isinstance(value, str) and len(value) <= 512)
+                elif key in {"audio_source_verified", "audio_present"}:
+                    valid = type(value) is bool
+                else:
+                    valid = isinstance(value, str) and len(value) <= 512
+                if valid:
+                    output[name][key] = value
+            if layer["status"] == "unavailable":
+                if not _verified_source_unavailable(layer, row):
+                    output[name] = {**output[name], "status": "processing_failed",
+                                    "error_type": "InvalidSourceUnavailableEvidence"}
+                    continue
+                output[name].update({key: layer[key] for key in (
+                    "source_status_code", "source_status_message", "reason", "captured_at", "source_url"
+                )})
+                previous = layer.get("previous_success")
+                if isinstance(previous, dict) and previous.get("status") in ("present", "not_present"):
+                    output[name]["previous_success"] = {
+                        key: previous[key] for key in _PREVIOUS_SUCCESS_FIELDS
+                        if key in previous and previous[key] is not None
+                    }
+                output[name]["retained_evidence_available"] = flags[name]
+                output[name]["evidence_current"] = False
+                output[name]["retained_evidence_note"] = (
+                    "Previously stored evidence is retained, but the public source is unavailable. "
+                    "The captured_at above dates the availability check, not the retained content. "
+                    "Use previous_success for original evidence provenance; if absent, its original "
+                    "capture time and source are unknown."
+                )
+        else:
+            output[name] = {
+                "status": "unknown" if flags[name] else "pending",
+                "processed_at": None,
+                "source": None,
+            }
+    ocr = (row.get("metadata") or {}).get("ocr_evidence") or {}
+    if (output["ocr"]["status"] != "unavailable"
+            and ocr.get("scope") == "photo_slides" and not _valid_photo_ocr(ocr)):
+        output["ocr"] = {**output["ocr"], "status": "processing_failed",
+                         "error_type": "InvalidPhotoSlideEvidence"}
+    return {"version": 1, "stored_version": 1 if versioned else None, "layers": output}
+
+
+def _evidence_coverage(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    flags = [_evidence_flags(row) for row in rows]
+    outcomes = [_enrichment_evidence(row)["layers"] for row in rows]
+    layer_counts = {name: {status: 0 for status in LAYER_STATUSES} for name in ENRICHMENT_LAYERS}
+    for layers in outcomes:
+        for name, layer in layers.items():
+            layer_counts[name][layer["status"]] += 1
+    statuses = [{layer["status"] for layer in layers.values()} for layers in outcomes]
+    return {
+        "catalog_posts": len(rows),
+        "fully_processed_posts": sum(states <= _PROCESSED_LAYER_STATUSES for states in statuses),
+        "source_unavailable_posts": sum("unavailable" in states for states in statuses),
+        "processing_failed_posts": sum("processing_failed" in states for states in statuses),
+        "pending_or_unknown_posts": sum(bool(states & {"pending", "unknown"}) for states in statuses),
+        "all_layers_terminal_posts": sum(
+            states <= (_PROCESSED_LAYER_STATUSES | {"unavailable"}) for states in statuses
+        ),
+        "retained_evidence_unavailable_posts": sum(
+            any(layer.get("retained_evidence_available") for layer in layers.values()) for layers in outcomes
+        ),
+        "stored_evidence_note": (
+            "Caption, transcript, OCR and component counts below describe stored evidence, including "
+            "historical evidence retained for unavailable sources. They do not establish current public "
+            "accessibility. Enrichment layer outcomes distinguish unavailable, failed, pending and processed "
+            "posts against the full catalog_posts denominator; post outcome counts may overlap."
+        ),
+        "captions": sum(flag["caption"] for flag in flags),
+        "transcripts": sum(flag["transcript"] for flag in flags),
+        "timed_transcripts": sum(flag["timed_transcript"] for flag in flags),
+        "onscreen_ocr": sum(flag["ocr"] for flag in flags),
+        "opening_ocr": sum(flag["opening_ocr"] for flag in flags),
+        "photo_ocr": sum(flag["photo_ocr"] for flag in flags),
+        "components": sum(flag["components"] for flag in flags),
+        "enrichment_layers": layer_counts,
+    }
 
 
 def _corpus_truncated(rows: list[dict[str, Any]]) -> bool:
@@ -313,6 +546,7 @@ def _manifest_row(
     metrics = row.get("metrics") or {}
     meta = row.get("metadata") or {}
     vid = str(row.get("platform_post_id"))
+    evidence = _evidence_flags(row)
     item: dict[str, Any] = {
         "video_id": vid,
         "posted_at": row.get("posted_at"),
@@ -338,6 +572,14 @@ def _manifest_row(
         "days_since_previous_post": cadence.get("days_since_previous_post"),
         "posts_in_same_week": cadence.get("posts_in_same_week"),
         "has_transcript": bool(row.get("transcript")),
+        "has_caption": evidence["caption"],
+        "has_timed_transcript": evidence["timed_transcript"],
+        "has_onscreen_ocr": evidence["ocr"],
+        "has_opening_ocr": evidence["opening_ocr"],
+        "has_photo_ocr": evidence["photo_ocr"],
+        "evidence_status": {
+            name: layer["status"] for name, layer in _enrichment_evidence(row)["layers"].items()
+        },
         "has_components": isinstance(meta.get("components"), dict),
         "is_catalog_stub": bool(meta.get("is_catalog_stub")),
         "is_deep_sample": bool((meta.get("sample_plan") or {}).get("is_deep_sample")),
@@ -431,11 +673,17 @@ def get_peer_corpus_manifest(
             "captions_included": include_captions,
             "sample_only": sample_only,
             "ordering": order,
+            "coverage": _evidence_coverage(rows),
             "field_coverage": {
                 "views": sum(1 for i in items if i["views"] is not None),
                 "duration_sec": sum(1 for i in items if i["duration_sec"] is not None),
                 "saves": sum(1 for i in items if i["saves"] is not None),
                 "transcript": sum(1 for i in items if i["has_transcript"]),
+                "caption": sum(1 for i in items if i["has_caption"]),
+                "timed_transcript": sum(1 for i in items if i["has_timed_transcript"]),
+                "opening_ocr": sum(1 for i in items if i["has_opening_ocr"]),
+                "onscreen_ocr": sum(1 for i in items if i["has_onscreen_ocr"]),
+                "photo_ocr": sum(1 for i in items if i["has_photo_ocr"]),
                 "components": sum(1 for i in items if i["has_components"]),
             },
             "posts": items,
@@ -582,13 +830,16 @@ def get_peer_content_batch(
             meta = row.get("metadata") or {}
             hook_detail = meta.get("hook_detail") or {}
             components = meta.get("components") if isinstance(meta.get("components"), dict) else None
+            ocr_packet = _ocr_packet(meta)
+            photo = ocr_packet["ocr_scope"] == "photo_slides"
+            valid_photo = photo and ocr_packet["ocr_sampling_complete"]
             packet: dict[str, Any] = {
                 "video_id": vid,
                 "post_url": row.get("post_url"),
                 "posted_at": row.get("posted_at"),
                 "era": eras.get(vid),
-                "duration_sec": _num_or_none((row.get("metrics") or {}).get("duration_sec")),
-                "format": row.get("format"),
+                "duration_sec": None if photo else _num_or_none((row.get("metrics") or {}).get("duration_sec")),
+                "format": "photo_slideshow" if valid_photo else row.get("format"),
                 "caption": row.get("caption"),
                 "title": row.get("title"),
                 "hook": row.get("hook"),
@@ -596,20 +847,10 @@ def get_peer_content_batch(
                 "spoken_hook": hook_detail.get("spoken_hook"),
                 "onscreen_hook": hook_detail.get("onscreen_hook"),
                 "caption_hook": hook_detail.get("caption_hook"),
-                "ocr_scope": "opening_frames",
-                "ocr_note": (
-                    "On-screen text is sampled at hook timestamps only, so pacing and "
-                    "mid-video captioning are not in evidence. The text is often a "
-                    "FRAGMENT ('THIS IS WHY', 'KILLS YOUR') because captions animate "
-                    "word by word and a frame catches mid-phrase. Treat it as a clue "
-                    "to the on-screen style, never as the full on-screen hook; the "
-                    "spoken transcript and caption are the complete channels."
-                ),
-                "ocr_frames": (meta.get("ocr_evidence") or {}).get("frames") or [],
-                "ocr_results": (meta.get("ocr_evidence") or {}).get("results") or [],
-                "ocr_model": (meta.get("ocr_evidence") or {}).get("model"),
+                **ocr_packet,
                 "metrics": row.get("metrics") or {},
                 "metrics_provenance": row.get("metrics_provenance"),
+                "enrichment": _enrichment_evidence(row),
                 "local_views_ratio": rolling.get(vid, {}).get("views_ratio"),
                 "local_tier": rolling.get(vid, {}).get("tier"),
                 "local_median_views": rolling.get(vid, {}).get("local_median_views"),
@@ -742,6 +983,7 @@ def get_peer_library_brief(account: str) -> dict[str, Any]:
             return {
                 "account": handle,
                 "catalog_size": 0,
+                "coverage": _evidence_coverage([]),
                 "note": f"No synced posts for account '{handle}'. Run the peer ingest first.",
             }
 
@@ -807,6 +1049,7 @@ def get_peer_library_brief(account: str) -> dict[str, Any]:
             "top_by_local_ratio": top,
             "bottom_by_local_ratio": bottom,
             "coverage": {
+                **_evidence_coverage(rows),
                 "transcripts": with_transcript,
                 "components": with_components,
                 "comment_analysis": with_comments,

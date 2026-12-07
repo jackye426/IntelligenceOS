@@ -19,6 +19,15 @@ FIELDS = {
 }
 SOURCES = {"tiktok": "yt_dlp", "instagram": "instaloader"}
 
+
+def tiktok_uploader_handle(payload):
+    """yt-dlp exposes the numeric author ID separately from the username."""
+    handle = str(payload.get("uploader") or "").strip().lstrip("@").lower()
+    if handle:
+        return handle
+    author_id = str(payload.get("uploader_id") or "").strip().lstrip("@").lower()
+    return author_id if author_id and not author_id.isdigit() else None
+
 def tiktok_posts(handle):
     # Keep existing third-party yt-dlp ingestion, without official API fallback.
     output = subprocess.check_output(
@@ -28,7 +37,7 @@ def tiktok_posts(handle):
     )
     result = json.loads(output)
     entries = result.get("entries")
-    uploader = str(result.get("uploader_id") or result.get("uploader") or "").lstrip("@").lower()
+    uploader = tiktok_uploader_handle(result)
     if uploader and uploader != handle and not all(
         f"/@{handle}/video/" in str(row.get("url") or row.get("webpage_url") or "")
         for row in (entries or []) if isinstance(row, dict)
