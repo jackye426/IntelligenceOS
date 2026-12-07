@@ -9,6 +9,7 @@ from pathlib import Path
 
 from marketing_pipeline import config
 from marketing_pipeline.tiktok.stages.collect_catalog import load_catalog
+from marketing_pipeline.tiktok.stages.collect_comments import comment_files
 
 
 def write_comments_digest(
@@ -22,7 +23,7 @@ def write_comments_digest(
     out_csv = out_csv or config.EXPORTS_DIR / "ALL_COMMENTS.csv"
     out_txt.parent.mkdir(parents=True, exist_ok=True)
 
-    raw_files = sorted(raw_dir.glob("*.json"), key=lambda p: catalog.get(p.stem, {}).get("post_date_utc", ""), reverse=True)
+    raw_files = sorted(comment_files(raw_dir), key=lambda p: catalog.get(p.stem, {}).get("post_date_utc", ""), reverse=True)
 
     lines = [
         "# Docmap TikTok — ALL COMMENTS",

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from marketing_pipeline import config
 from marketing_pipeline.tiktok.stages import comment_labels
+from marketing_pipeline.tiktok.stages.collect_comments import comment_files
 
 # Vocabularies live in comment_labels so a peer library is not labelled with
 # DocMap's endometriosis regex (which would bucket almost everything as
@@ -56,10 +57,11 @@ def rebuild_comment_analysis(analysis_dir: Path | None = None) -> dict[str, int]
     all_top = []
     labeled_files = 0
 
-    for path in sorted(raw_dir.glob("*.json")):
+    for path in sorted(comment_files(raw_dir)):
         video_id = path.stem
         comments = json.loads(path.read_text(encoding="utf-8"))
         if not comments:
+            (out_dir / f"comments_labeled_{video_id}.json").write_text("[]", encoding="utf-8")
             summaries.append(
                 {"video_id": video_id, "n_fetched": 0, "themes": {}, "note": "no comments returned"}
             )

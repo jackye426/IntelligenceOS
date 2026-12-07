@@ -223,7 +223,8 @@ def _merge_metadata(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[st
         prior = stored.get(key)
         if key in protected and _nonempty(prior):
             continue
-        if key == "transcript_status" and prior in {"transcribed", "present", "not_present"}:
+        if key == "transcript_status" and (prior in {"transcribed", "present", "not_present"}
+                or stored.get("transcript_backfill") and prior in {"soundtrack_only", "unavailable"} and value == "pending"):
             continue
         if key == "whisper_model" and stored.get("transcript_segments"):
             continue

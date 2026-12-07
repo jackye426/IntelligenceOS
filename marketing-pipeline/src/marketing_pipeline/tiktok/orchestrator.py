@@ -163,8 +163,8 @@ def run_analyze() -> dict[str, str | int]:
     return run_export()
 
 
-def run_refresh_comments(*, force: bool = False) -> dict:
-    comment_counts = collect_comments(force=force)
+def run_refresh_comments(*, force: bool = False, catalog_counts: dict[str, int | None] | None = None) -> dict:
+    comment_counts = collect_comments(force=force, catalog_counts=catalog_counts)
     analysis_counts = rebuild_comment_analysis()
     digest_counts = write_comments_digest()
     return {
