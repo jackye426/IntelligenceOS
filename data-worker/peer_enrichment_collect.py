@@ -125,6 +125,11 @@ def _public_source_item(raw: bytes, handle: str, video_id: str, url: str) -> dic
     except (UnicodeDecodeError, ValueError, KeyError, TypeError):
         raise EnrichmentError("public_structured_source_unavailable") from None
     status, message = detail.get("statusCode"), detail.get("statusMsg")
+    if (handle == "docmap" and type(status) is int and status == 10204 and message == "item doesn't exist"
+            and not (detail.get("itemInfo") or {}).get("itemStruct")):
+        raise SourceUnavailable({"source": "tiktok_public_page", "source_status_code": status,
+            "source_status_message": message, "reason": "source_reported_missing", "source_url": url,
+            "captured_at": datetime.now(timezone.utc).isoformat()})
     if type(status) is int and status == 10204 and message in ("status_deleted", "status_self_see"):
         raise SourceUnavailable({"source": "tiktok_public_page", "source_status_code": status,
             "source_status_message": message,
