@@ -42,7 +42,6 @@ from marketing_pipeline.tiktok.orchestrator import (  # noqa: E402
     run_display_snapshots,
     run_export,
     run_ocr_batch,
-    run_refresh_comments,
     run_studio_listen_production,
     run_sync_playbooks_cmd,
     run_sync_supabase,
@@ -59,6 +58,7 @@ from marketing_pipeline.instagram.orchestrator import (  # noqa: E402
 )
 
 from common.supabase_client import get_client  # noqa: E402
+from owned_comments import refresh_owned_comments  # noqa: E402
 from social_metrics import (  # noqa: E402
     TARGETS, TIKTOK_PEERS, refresh as refresh_social_metrics, refresh_public_peers, write_snapshot,
 )
@@ -113,6 +113,7 @@ def _refresh_social_pipeline(*, include_ocr: bool = False, include_peers: bool =
         targets["tiktok"] += TIKTOK_PEERS
 
     observed_docmap_posts: dict[str, str] = {}
+    observed_comment_counts: dict[str, int] = {}
 
     def enrich(captured):
         results = {}
@@ -129,7 +130,11 @@ def _refresh_social_pipeline(*, include_ocr: bool = False, include_peers: bool =
                 if platform == "tiktok":
                     stage_failures = []
                     try:
-                        run_refresh_comments()
+                        comments = refresh_owned_comments(client, observed_comment_counts)
+                        if comments["comments"]["errors"] or comments["server"]["errors"]:
+                            stage_failures.append("comments")
+                        logger.info("Comment refresh fetched=%d errors=%d server=%s",
+                                    comments["comments"]["fetched"], comments["comments"]["errors"], comments["server"])
                     except Exception as exc:
                         stage_failures.append("comments")
                         logger.warning("Optional comment refresh failed: %s", type(exc).__name__)
@@ -160,6 +165,8 @@ def _refresh_social_pipeline(*, include_ocr: bool = False, include_peers: bool =
         write_snapshot(client, platform, handle, observation, captured_at)
         if (platform, handle) == ("tiktok", "docmap"):
             observed_docmap_posts[observation[0]] = observation[1]
+            if "comments" in observation[3]:
+                observed_comment_counts[observation[0]] = observation[3]["comments"]
 
     return refresh_social_metrics(
         targets=targets,

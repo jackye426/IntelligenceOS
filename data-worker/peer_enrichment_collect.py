@@ -94,7 +94,7 @@ class SourceUnavailable(EnrichmentError):
 
 
 def _public_source(handle: str, video_id: str, url: str) -> dict:
-    if (handle not in ACCOUNTS or not re.fullmatch(r"[0-9]{5,25}", str(video_id))
+    if (handle not in ACCOUNTS and handle != "docmap" or not re.fullmatch(r"[0-9]{5,25}", str(video_id))
             or url != f"https://www.tiktok.com/@{handle}/video/{video_id}"):
         raise EnrichmentError("invalid_public_source_identity")
     photo_url = f"https://www.tiktok.com/@{handle}/photo/{video_id}"
