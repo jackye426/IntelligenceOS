@@ -101,6 +101,7 @@ from tools.get_weekly_briefing import get_weekly_briefing  # noqa: E402
 from tools.search_knowledge import search_knowledge  # noqa: E402
 from tools.search_practitioners import search_practitioners  # noqa: E402
 from tools import justin_research  # noqa: E402
+from tools import content_workflows  # noqa: E402
 from tools.personal_x import (  # noqa: E402
     get_personal_x_archive_status,
     get_personal_x_post,
@@ -122,8 +123,26 @@ mcp = FastMCP(
 
 
 @mcp.tool()
+def get_content_workflow_tool(
+    workflow: content_workflows.WorkflowName = "analysis",
+    project: content_workflows.ProjectName | None = None,
+    document: content_workflows.DocumentName = "workflow",
+    offset: int = 0,
+):
+    """Load the published method for creator analysis, research updates or detailed video script writing.
+
+    Start here for a fresh creator study, updates to findings, or a filming script.
+    workflow is analysis, monitoring or script-writing. project supplies the target
+    context, justin or simon. Omit project for independent creator research.
+    Read supporting documents by their returned document identifier. Follow
+    next_offset for the rest of a document and record content_version with the work.
+    """
+    return content_workflows.get_content_workflow(workflow, project, document, offset)
+
+
+@mcp.tool()
 def get_justin_research_overview_tool(topic: str | None = None):
-    """Justin Lee's SF fashion, SF day vlog, laundromat and learning center research. Start here.
+    """Justin Lee's SF fashion, SF day vlog, laundromat and learning center archive coverage and format results.
 
     Optional topic, e.g. fashion, vlog, laundromat, or learning center. Returns reference creators,
     archive and transcript coverage, and per-format sample sizes, median multiples and misses.

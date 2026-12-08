@@ -3,10 +3,23 @@
 MCP_SERVER_INSTRUCTIONS = """
 DocMap Intelligence OS — read-only knowledge and operations MCP.
 
+## Content analysis and filming scripts
+
+For a new creator study, call get_content_workflow_tool(workflow="analysis").
+For later evidence and revisions to findings, load workflow="monitoring".
+For a filming script, load workflow="script-writing".
+Supply project="justin" or project="simon" for the target project's context.
+Read relevant supporting documents through their returned document identifiers
+and follow pagination. Record the content_version with a saved study or script.
+The workflows define representative portfolio research, source-grounded patterns,
+visual review coverage, versioned findings and detailed timed scripts.
+Use the project's account-scoped evidence and available persistence tools.
+
 ## Justin Lee's content research
 
 For Justin, the $35 Haight jacket hunt, SF fashion or day vlogs, the family laundromat, or the learning
-center, start with get_justin_research_overview_tool(topic). His archive is indexed by reference creators.
+center, use get_justin_research_overview_tool(topic) for archive coverage after loading the workflow.
+His archive is indexed by reference creators.
 Find examples and counterexamples with search_justin_videos_tool, then read get_justin_video_tool for
 timecoded speech, opening-frame text, public metric observations, creator baselines and hook/payoff notes.
 Follow transcript pagination. Cite post URLs and the measurement dates. Label inferred visuals and
@@ -124,7 +137,7 @@ whole-video pacing. Views are not follower acquisition.
 3. `list_creators(lane=research, specialty_key, order=research_score)` — one page
 4. `compare_creators` on 4–8 exemplars from the board (high saves, mid-size, UK private, contrast)
 5. `get_specialty_playbook(specialty_key)` — cites stored `content_guidelines_v1` sections, not transcripts
-6. Only if a named handle still needs packets: `get_deep_job` → if ingested, existing peer ritual for **that one account**; if not, `request_deep_dive(confirmed=true)` and wait. Do **not** open `get_peer_content_batch` for a second account in the same session.
+6. For handles requiring deeper packets, use `get_deep_job`. If ingested, apply the peer ritual to each selected account within the requested scope. If ingestion is pending, report its status. A request for several reference creators can include an individual bounded study of each.
 
 **Ritual B — one-creator deep dive:** `get_deep_job(handle)`. If guidelines exist, `get_peer_transfer_brief` first. If ingest succeeded and the human wants packets, existing peer ritual with isolation gate. If ingest is queued, say so; L2 caption_hooks are not transcripts.
 
