@@ -57,7 +57,38 @@ The local endpoint is `http://127.0.0.1:8000/mcp`.
 
 ## Claude Desktop configuration
 
-**Claude Desktop does not support `"url"` in `claude_desktop_config.json`.** It only accepts stdio servers (`command` + `args`). Use the **`mcp-remote`** bridge to connect to our hosted Streamable HTTP server.
+### Direct cloud connection in Claude
+
+The Railway endpoint and collectors run independently of a local computer. For a
+connection from Claude's cloud, add a **custom Web connector**, rather than a
+local server in `claude_desktop_config.json`:
+
+1. Use the exact MCP URL: `https://mcp.docmap.co.uk/mcp`.
+2. Choose **No sign-in**. This server uses a fixed credential and does not yet
+   implement OAuth.
+3. Under **Request headers** (sometimes under Advanced), add the standard
+   `authorization` header with the full value `Bearer YOUR_MCP_AUTH_TOKEN`.
+   Include the space after `Bearer`; use the existing server credential from
+   the team password manager. Do not put it in the OAuth client ID or secret fields.
+4. Add the connector and enable it for the conversation.
+
+**Claude's request-header support is a limited beta.** If Request headers is
+absent, this direct configuration is unavailable for that account or organization.
+Adding only the URL will return 401. The server needs OAuth to support Claude's
+standard sign-in flow and ChatGPT's protected custom MCP connection. Do not remove
+server authentication to work around this limitation.
+
+See [Claude's connector authentication instructions](https://claude.com/docs/connectors/custom/add-unlisted#authenticate-with-request-headers).
+
+### Local bridge configuration
+
+This alternative uses a process on the local computer, which must stay on while
+that client connection is used. It does not make Claude's web/mobile connector
+available when the local computer is off.
+
+**Claude Desktop does not support `"url"` in `claude_desktop_config.json`.** That
+file accepts stdio servers (`command` + `args`). Use the **`mcp-remote`** bridge
+when configuring a local stdio connection to the hosted Streamable HTTP server.
 
 **Windows config file:** `%APPDATA%\Claude\claude_desktop_config.json`  
 **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
