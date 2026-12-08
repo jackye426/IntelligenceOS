@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from contextlib import closing
 from functools import lru_cache
@@ -54,6 +55,15 @@ def download(client, bucket, head):
     data = json.loads(gzip.decompress(packed))
     if data["schema"] != 1 or not data["coverage"] or not data["posts"]:
         raise ValueError("Invalid Justin research export")
+    # Editors can identify a place the automated captions misheard. Index the exact cited post.
+    labels = {}
+    for brief_text in data.get("briefs", {}).values():
+        for title, url in re.findall(r"\[([^\]\n]+)\]\((https://[^\s)]+)\)", brief_text):
+            labels.setdefault(url.rstrip("/"), set()).add(title)
+    for post in data["posts"]:
+        names = labels.get((post.get("url") or "").rstrip("/"))
+        if names:
+            post["labels_from_project_briefs"] = sorted(names)
     return data
 
 
@@ -130,6 +140,8 @@ def preview(p):
     fields = ("platform", "owner", "post_id", "creator", "topic", "collection", "media_type", "url", "published",
               "seconds", "latest_views", "views_observed_at", "transcript_source")
     result = {f: p.get(f) for f in fields}
+    if p.get("labels_from_project_briefs"):
+        result["labels_from_project_briefs"] = p["labels_from_project_briefs"]
     result.update(caption_preview=(p.get("caption") or "")[:220], timed_cue_count=len(p.get("cues", [])))
     if p.get("study"):
         result["study"] = {k: p["study"][k] for k in ("views", "measured_at", "relative_views", "neighbor_median",
@@ -161,7 +173,8 @@ def search(topic: str | None = None, creator: str | None = None, platform: str |
             continue
         if terms:
             study = p.get("study", {})
-            labels = [p["creator"], p["topic"], p.get("caption"), p.get("starter_angle"), *[study.get(k) for k in ("format","hook","payoff","note")],
+            labels = [p["creator"], p["topic"], p.get("caption"), p.get("starter_angle"),
+                      *p.get("labels_from_project_briefs", []), *[study.get(k) for k in ("format","hook","payoff","note")],
                       *(c[2] for c in p.get("cues", [])), *(f.get("text") for f in p.get("opening_ocr", []))]
             body = " ".join(str(v) for v in labels if v).replace("_", " ").casefold()
             if not all(t.replace("_", " ") in body for t in terms):

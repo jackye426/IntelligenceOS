@@ -9,7 +9,8 @@ from tools import justin_research as research
 
 
 def test_source_integrity_and_pinned_version():
-    data = {"schema": 1, "coverage": [{}], "posts": [{}]}
+    data = {"schema": 1, "coverage": [{}], "posts": [{"url": "https://example.com/post/1"}],
+            "briefs": {"first_three": "[Jared on Haight](https://example.com/post/1)"}}
     body = gzip.compress(json.dumps(data).encode())
 
     class Bucket:
@@ -18,7 +19,8 @@ def test_source_integrity_and_pinned_version():
             return {"Body": BytesIO(body)}
 
     head = {"ETag": "version", "ContentLength": len(body), "Metadata": {"sha256": sha256(body).hexdigest()}}
-    assert research.download(Bucket(), "research", head) == data
+    snapshot = research.download(Bucket(), "research", head)
+    assert snapshot["posts"][0]["labels_from_project_briefs"] == ["Jared on Haight"]
     head["Metadata"]["sha256"] = "changed"
     with pytest.raises(ValueError, match="checksum"):
         research.download(Bucket(), "research", head)
