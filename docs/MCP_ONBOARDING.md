@@ -71,6 +71,25 @@ When you agree on a next action in chat, say so clearly (e.g. “Log that decisi
 
 ---
 
+## Creator research, monitoring, and scripts
+
+Use the registered MCP tools to discover what this connection exposes. Their definitions are the source of truth for tool inputs. This guide tells you where to start. For the maintained workflow instructions, see the [content workflow index](https://github.com/jackye426/IntelligenceOS/blob/a66f13f547c79b4f35d87c8545c7c3cbc2cc1d03/mcp-server/content/README.md).
+
+| What you’re doing | Where to start |
+| --- | --- |
+| Review Simon’s posts or draft a script | Load `get_content_workflow_tool` with the Simon profile and `analysis`, `monitoring`, or `script-writing`. Use `endobowelsurgeon` for his account-scoped TikTok evidence. Keep Simon’s results separate from DocMap reposts and label any account analytics obtained separately. |
+| Study a TikTok reference creator | Check the creator profile or peer library. Read the library brief and era summary, page through the lean manifest, then pull evidence for selected post IDs. Keep captions, timed speech, opening OCR, and derived labels separate. Use the on-demand comments tool only when the question needs it and the account is supported. |
+| Work on Justin’s content | Load the Justin workflow profile and start from `get_justin_research_overview_tool`. Use Justin’s archive and saved briefs, not the medical peer-library route. |
+| Review DocMap’s own posts | Use the DocMap TikTok or Instagram tools. Don’t substitute counts from Simon or public peers for DocMap analytics. |
+
+**Existing backfill path:** Check `get_creator_profile_tool`, `get_deep_job_tool`, and the peer library if one exists. `request_deep_dive_tool` previews an ingestion request for a handle that has already passed profiling. Confirming it writes to the queue; it does not register a new URL or enroll the account in ongoing monitoring. Use the existing intake process for an unknown handle. The latest-80 metrics fetch is separate from content enrichment and doesn’t guarantee transcripts. Public collection for the monitored surgeon accounts uses an explicit account list.
+
+**Read before writing:** Catalogue reads, evidence batches, workflow instructions, and job status don’t change the research records. Confirming creator review, a deep-dive request, or a peer-brief save does. Once data is available, verify that the account and post IDs match and cite the metric capture dates. Report missing evidence rather than filling it in; opening-frame OCR doesn’t establish mid-video editing. Monitoring collects observations, while the review workflow proposes changes to guidance. Script drafting doesn’t publish a post.
+
+**Proposed, not available:** Pass one approved public TikTok profile URL to an onboarding tool. Backend code resolves the account, reuses an existing job, backfills up to 80 unique recent posts, reports coverage and gaps, and enrolls the account once its baseline is readable. Monitoring then picks up new posts without repeating the initial backfill. The cap applies to new onboarding, not to existing archives.
+
+---
+
 ## What can you ask Claude to do?
 
 ### TikTok — performance & rankings
